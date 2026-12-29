@@ -56,7 +56,17 @@ class GuardrailStatus:
     message: str
 
 
-def compact_value(val: Any, *, max_str: int = 80, max_list: int = 4, depth: int = 0) -> Any:
+IGNORED_DIST_KEYS = frozenset({"seed", "id", "sample_id"})
+
+
+def compact_value(
+    val: Any,
+    *,
+    max_str: int = 80,
+    max_list: int = 4,
+    max_dict: int = 6,
+    depth: int = 0,
+) -> Any:
     """Summarize large nested traces (e.g., 140-pt trajectories) to keep CLI output token-safe."""
     if depth >= 3:
         text = repr(val)
@@ -65,31 +75,54 @@ def compact_value(val: Any, *, max_str: int = 80, max_list: int = 4, depth: int 
         return val if len(val) <= max_str else val[: max_str - 3] + "..."
     if isinstance(val, list):
         if len(val) <= max_list:
-            return [compact_value(x, max_str=max_str, max_list=max_list, depth=depth + 1) for x in val]
-        head = compact_value(val[0], max_str=24, max_list=3, depth=depth + 1)
-        tail = compact_value(val[-1], max_str=24, max_list=3, depth=depth + 1)
+            return [
+                compact_value(x, max_str=max_str, max_list=max_list, max_dict=max_dict, depth=depth + 1)
+                for x in val
+            ]
+        head = compact_value(val[0], max_str=24, max_list=3, max_dict=max_dict, depth=depth + 1)
+        tail = compact_value(val[-1], max_str=24, max_list=3, max_dict=max_dict, depth=depth + 1)
         return f"<list len={len(val)} {head!r}..{tail!r}>"
     if isinstance(val, dict):
         items = list(val.items())
         out = {
-            str(k): compact_value(v, max_str=max_str, max_list=max_list, depth=depth + 1)
-            for k, v in items[:6]
+            str(k): compact_value(
+                v, max_str=max_str, max_list=max_list, max_dict=max_dict, depth=depth + 1
+            )
+            for k, v in items[:max_dict]
         }
-        if len(items) > 6:
-            out["..."] = f"+{len(items) - 6}"
+        if len(items) > max_dict:
+            out["..."] = f"+{len(items) - max_dict}"
         return out
     return val
 
 
-def check_overfit_warning(record: TrialRecord, max_gap: float = 0.08) -> str | None:
-    """Warn when internal dev-train vs dev-val generalization gap exceeds threshold."""
+def downsample_sequence(seq: list[Any], waypoints: int = 12) -> list[dict[str, Any]]:
+    """Return evenly spaced waypoints including the first and last indices."""
+    n = len(seq)
+    if n == 0:
+        return []
+    if waypoints <= 1 or n == 1:
+        return [{"step": 0, "value": seq[0]}]
+    if n <= waypoints:
+        return [{"step": i, "value": val} for i, val in enumerate(seq)]
+    indices = sorted({round(i * (n - 1) / (waypoints - 1)) for i in range(waypoints)})
+    return [{"step": idx, "value": seq[idx]} for idx in indices]
+
+
+def check_overfit_warning(record: TrialRecord, max_gap: float = 0.12) -> str | None:
+    """Warn when internal dev-train vs dev-val relative generalization gap exceeds threshold."""
     if record.dev_train_score is None or record.dev_val_score is None or record.overfit_gap is None:
         return None
-    if record.overfit_gap > max_gap:
+    if record.dev_train_score <= 0 and record.dev_val_score <= 0:
+        return None
+    scale = max(1.0, abs(record.dev_train_score), abs(record.dev_val_score))
+    rel_gap = record.overfit_gap / scale
+    if rel_gap > max_gap:
         return (
             f"OVERFIT WARNING: dev_train={record.dev_train_score:.4f} vs "
-            f"dev_val={record.dev_val_score:.4f} (gap=+{record.overfit_gap:.4f} > {max_gap:.2f}). "
-            "Check for sender/seed memorization before freezing."
+            f"dev_val={record.dev_val_score:.4f} (gap=+{record.overfit_gap:.4f}, "
+            f"{rel_gap:.1%} relative > {max_gap:.0%}). "
+            "Check for train-split memorization or brittle thresholds before freezing."
         )
     return None
 
@@ -127,7 +160,7 @@ def best_valid_trial(trials: list[TrialRecord]) -> TrialRecord | None:
     valid = [t for t in trials if t.status != "rejected_golden"]
     if not valid:
         return None
-    return max(valid, key=lambda t: (round(t.dev_score, 9), -t.policy.bytes))
+    return max(valid, key=lambda t: (round(t.dev_score, 9), -t.policy.ast_nodes, -t.policy.bytes))
 
 
 def append_trial(ledger_dir: Path, record: TrialRecord, outcomes: list[SampleOutcome]) -> None:
@@ -140,7 +173,7 @@ def append_trial(ledger_dir: Path, record: TrialRecord, outcomes: list[SampleOut
     traces_dir.mkdir(parents=True, exist_ok=True)
     with trace_path(ledger_dir, record.trial_id).open("w", encoding="utf-8") as fh:
         for outcome in outcomes:
-            fh.write(json.dumps(outcome.to_dict(), sort_keys=True) + "\n")
+            fh.write(json.dumps(outcome.to_dict(), sort_keys=False) + "\n")
 
     _rewrite_summary_csv(ledger_dir, load_trials(ledger_dir))
 
@@ -276,30 +309,58 @@ def check_anti_tuning_guardrail(
     )
 
 
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
 def find_contrastive_pairs(
     outcomes: list[SampleOutcome],
     limit: int = 5,
+    *,
+    split: str | None = None,
+    tag: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Pair failing samples with their closest passing neighbor using numeric obs_summary."""
-    failures = [o for o in outcomes if not o.passed]
+    """Pair failing samples with their closest passing neighbor using mixed numeric + categorical RMS distance."""
+    failures = [
+        o
+        for o in outcomes
+        if not o.passed
+        and (split is None or o.split == split)
+        and (tag is None or o.failure_tag == tag)
+    ]
     passes = [o for o in outcomes if o.passed]
     pairs: list[dict[str, Any]] = []
 
-    def numeric_vec(obs: dict[str, Any]) -> dict[str, float]:
-        return {k: float(v) for k, v in obs.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
-
-    pass_vecs = [(p, numeric_vec(p.obs_summary)) for p in passes]
+    # Compute min/max spans for numeric (non-bool) features across all outcomes so scales stay comparable.
+    spans: dict[str, float] = {}
+    all_keys: set[str] = set()
+    for o in outcomes:
+        all_keys.update(o.obs_summary.keys())
+    for key in all_keys - IGNORED_DIST_KEYS:
+        nums = [float(o.obs_summary[key]) for o in outcomes if key in o.obs_summary and _is_num(o.obs_summary[key])]
+        if nums:
+            spans[key] = max(max(nums) - min(nums), 1e-9)
 
     for fail in failures[:limit]:
-        f_vec = numeric_vec(fail.obs_summary)
+        f_obs = fail.obs_summary
+        f_keys = {k for k in f_obs if k not in IGNORED_DIST_KEYS}
         nearest: SampleOutcome | None = None
         best_dist = float("inf")
-        if f_vec and pass_vecs:
-            for cand, c_vec in pass_vecs:
-                shared = set(f_vec) & set(c_vec)
+        if f_keys and passes:
+            for cand in passes:
+                c_obs = cand.obs_summary
+                shared = f_keys & (set(c_obs.keys()) - IGNORED_DIST_KEYS)
                 if not shared:
                     continue
-                dist = sum((f_vec[k] - c_vec[k]) ** 2 for k in shared) ** 0.5
+                sq_sum = 0.0
+                for key in shared:
+                    fv, cv = f_obs[key], c_obs[key]
+                    if _is_num(fv) and _is_num(cv) and key in spans:
+                        d_k = abs(float(fv) - float(cv)) / spans[key]
+                    else:
+                        d_k = 0.0 if fv == cv else 1.0
+                    sq_sum += d_k * d_k
+                dist = (sq_sum / len(shared)) ** 0.5
                 if dist < best_dist:
                     best_dist = dist
                     nearest = cand

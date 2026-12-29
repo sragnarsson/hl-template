@@ -252,3 +252,121 @@ def decide(o, s=None): return M.get(o['root_domain'], 'Receipts'), {}
     assert b_ent.delta_vs_base == 0.0
 
 
+def test_pr3_meta_hl_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from hl.cli import main as cli_main
+    from hl.ledger import check_overfit_warning, downsample_sequence, load_trace
+    from hl.protocol import PolicyMetrics, SampleOutcome, TrialRecord
+
+    # 1. Scale-relative overfit warning ignores benign return shifts and negative baselines
+    pm = PolicyMetrics(bytes=100, loc=4, ast_nodes=10, sha256="a" * 64)
+    benign = TrialRecord(
+        trial_id="T0001", timestamp_utc="", git_commit="", kind="tune", structure_tag="s",
+        hypothesis="", parent_id=None, dev_score=201.0, pass_rate=0.9, n_samples=30,
+        golden_passed=3, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=True,
+        status="kept", dev_train_score=205.0, dev_val_score=195.0, overfit_gap=10.0,
+    )
+    neg_base = TrialRecord(
+        trial_id="T0001", timestamp_utc="", git_commit="", kind="explore", structure_tag="s",
+        hypothesis="", parent_id=None, dev_score=-109.0, pass_rate=0.03, n_samples=30,
+        golden_passed=0, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=False,
+        status="rejected_golden", dev_train_score=-91.0, dev_val_score=-145.0, overfit_gap=54.0,
+    )
+    real_overfit = TrialRecord(
+        trial_id="T0002", timestamp_utc="", git_commit="", kind="pivot", structure_tag="s",
+        hypothesis="", parent_id=None, dev_score=150.0, pass_rate=0.7, n_samples=30,
+        golden_passed=3, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=True,
+        status="kept", dev_train_score=200.0, dev_val_score=120.0, overfit_gap=80.0,
+    )
+    assert check_overfit_warning(benign) is None
+    assert check_overfit_warning(neg_base) is None
+    msg = check_overfit_warning(real_overfit)
+    assert msg is not None and "40.0%" in msg and "memorization" in msg
+
+    # 2. Mixed numeric + categorical contrastive distance & split/tag filters
+    outcomes = [
+        SampleOutcome("f1", False, 0.0, "A", "B", {}, 0.01, "tag_x", {"seed": 1, "dom": "a.com", "val": 10.0}, "val"),
+        SampleOutcome("f2", False, 0.0, "A", "C", {}, 0.01, "tag_y", {"seed": 2, "dom": "b.com", "val": 10.0}, "train"),
+        SampleOutcome("p1", True, 1.0, "B", "B", {}, 0.01, None, {"seed": 999, "dom": "c.com", "val": 10.0}, "train"),
+        SampleOutcome("p2", True, 1.0, "B", "B", {}, 0.01, None, {"seed": 500, "dom": "a.com", "val": 12.0}, "train"),
+    ]
+    pairs = find_contrastive_pairs(outcomes, limit=5, split="val", tag="tag_x")
+    assert len(pairs) == 1
+    assert pairs[0]["nearest_pass"].sample_id == "p1"  # val matches, dom differs (ignored seed)
+    assert pairs[0]["distance"] > 0.0
+
+    # 3. Downsample preserves endpoints
+    ds = downsample_sequence(list(range(140)), waypoints=8)
+    assert len(ds) == 8 and ds[0]["step"] == 0 and ds[-1]["step"] == 139
+
+    # 4. Trace insertion order, AST-first tie-breaking, diff notice, freeze mismatch guard, and hl trace CLI
+    ledger_dir = tmp_path / "ledger"
+    freeze_dir = tmp_path / "freeze"
+    pol_verbose = tmp_path / "pv.py"
+    pol_verbose.write_text(
+        "def decide(o, s=None):\n"
+        "    t = (o['subject'] + ' ' + o['snippet']).lower()\n"
+        "    if 'sign-in' in t: return 'Auth & Alerts', {'ranked': {'zeta': 3, 'alpha': 1, 'mid': 2}, 'traj': list(range(140))}\n"
+        "    if 'billing' in t: return 'Bills', {'ranked': {'zeta': 3, 'alpha': 1, 'mid': 2}, 'traj': list(range(140))}\n"
+        "    x = 'Receipts'\n"
+        "    return x, {'ranked': {'zeta': 3, 'alpha': 1, 'mid': 2}, 'traj': list(range(140))}\n",
+        encoding="utf-8",
+    )
+    pol_ast_smaller = tmp_path / "pa.py"
+    # More bytes (long comment) but fewer AST nodes than pol_verbose
+    pol_ast_smaller.write_text(
+        "# " + ("comment " * 45) + "\n"
+        "def decide(o, s=None):\n"
+        "    t = o['subject'].lower()\n"
+        "    return ('Auth & Alerts' if 'sign-in' in t else 'Bills' if 'billing' in t else 'Receipts'), {}\n",
+        encoding="utf-8",
+    )
+    pol_better = tmp_path / "pb.py"
+    pol_better.write_text(
+        "def decide(o, s=None):\n"
+        "    t = o['subject'].lower()\n"
+        "    return ('Auth & Alerts' if 'sign-in' in t else 'Bills' if 'billing' in t else 'Shipping' if 'shipped' in t else 'Receipts'), {}\n",
+        encoding="utf-8",
+    )
+    golden = tmp_path / "empty.json"
+    golden.write_text("[]", encoding="utf-8")
+
+    r1 = run_dev_eval(
+        REPO_ROOT, kind="explore", hypothesis="v1", policy_path=pol_verbose,
+        adapter_path=REPO_ROOT / "meta" / "tasks" / "shifting_triage.py", golden_path=golden, ledger_dir=ledger_dir,
+    )
+    r2 = run_dev_eval(
+        REPO_ROOT, kind="compress", hypothesis="fewer AST despite more bytes", policy_path=pol_ast_smaller,
+        adapter_path=REPO_ROOT / "meta" / "tasks" / "shifting_triage.py", golden_path=golden, ledger_dir=ledger_dir,
+    )
+    assert r2.record.policy.bytes > r1.record.policy.bytes
+    assert r2.record.policy.ast_nodes < r1.record.policy.ast_nodes
+    assert r2.record.is_new_best is True
+
+    # Diagnostic key order preserved in JSONL
+    loaded = load_trace(ledger_dir, "T0001")
+    assert list(loaded[0].diagnostics["ranked"].keys()) == ["zeta", "alpha", "mid"]
+
+    # Freeze blocks mismatched policy unless allow_non_best=True
+    with pytest.raises(ValueError, match="does not match best valid trial"):
+        freeze_policy(REPO_ROOT, "bad", policy_path=pol_better, ledger_dir=ledger_dir, freeze_root=freeze_dir)
+    forced = freeze_policy(
+        REPO_ROOT, "forced", policy_path=pol_better, ledger_dir=ledger_dir, freeze_root=freeze_dir, allow_non_best=True
+    )
+    assert json.loads((forced / "manifest.json").read_text())["matches_best_dev_trial"] is False
+
+    # CLI checks: hl diff truncation notice, hl trace, hl freeze --force summary
+    run_dev_eval(
+        REPO_ROOT, kind="pivot", hypothesis="ship", policy_path=pol_better,
+        adapter_path=REPO_ROOT / "meta" / "tasks" / "shifting_triage.py", golden_path=golden, ledger_dir=ledger_dir,
+    )
+    monkeypatch.chdir(tmp_path)
+    assert cli_main(["diff", "T0001", "T0003", "--limit", "2"]) == 0
+    diff_out = capsys.readouterr().out
+    assert "showing 2 of" in diff_out and "ast " in diff_out and "loc " in diff_out
+
+    assert cli_main(["trace", "T0001", "train-000", "--waypoints", "6"]) == 0
+    trace_out = capsys.readouterr().out
+    assert '"step": 139' in trace_out
+
+
+

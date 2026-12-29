@@ -213,9 +213,8 @@ def run_dev_eval(
     else:
         status = "kept"
         better_score = round(dev_score, 9) > round(prev_best.dev_score, 9)
-        tied_smaller = (
-            round(dev_score, 9) == round(prev_best.dev_score, 9)
-            and metrics.bytes < prev_best.policy.bytes
+        tied_smaller = round(dev_score, 9) == round(prev_best.dev_score, 9) and (
+            (metrics.ast_nodes, metrics.bytes) < (prev_best.policy.ast_nodes, prev_best.policy.bytes)
         )
         is_new_best = better_score or tied_smaller
 
@@ -326,11 +325,28 @@ def freeze_policy(
     extra_artifacts: list[Path] | None = None,
     ledger_dir: Path | None = None,
     freeze_root: Path | None = None,
+    allow_non_best: bool = False,
 ) -> Path:
     """Snapshot policy + optional learned artifacts with SHA-256 manifest for blind refereeing."""
     policy_path = policy_path or (repo_root / "policy" / "current.py")
     ledger_dir = ledger_dir or (repo_root / "ledger")
     freeze_root = freeze_root or (repo_root / "freeze")
+
+    metrics = measure_policy(policy_path)
+    trials = load_trials(ledger_dir)
+    best = best_valid_trial(trials)
+    matches_best = best is not None and metrics.sha256 == best.policy.sha256
+
+    if trials and not matches_best and not allow_non_best:
+        if best is None:
+            raise ValueError(
+                "No golden-passing trial recorded in ledger. Iterate until golden passes or pass --force."
+            )
+        raise ValueError(
+            f"Policy {policy_path.name} (sha256={metrics.sha256[:12]}) does not match best valid trial "
+            f"{best.trial_id} (sha256={best.policy.sha256[:12]}, score={best.dev_score:.4f}). "
+            "Run `uv run hl eval` first or pass --force to freeze anyway."
+        )
 
     dest = freeze_root / name
     dest.mkdir(parents=True, exist_ok=True)
@@ -352,15 +368,13 @@ def freeze_policy(
             "bytes": target.stat().st_size,
         }
 
-    trials = load_trials(ledger_dir)
-    best = best_valid_trial(trials)
-    metrics = measure_policy(frozen_policy)
     manifest = {
         "name": name,
         "created_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": current_git_commit(repo_root),
         "policy_metrics": metrics.to_dict(),
         "best_dev_trial": best.to_dict() if best else None,
+        "matches_best_dev_trial": matches_best,
         "files": files_manifest,
     }
     (dest / "manifest.json").write_text(

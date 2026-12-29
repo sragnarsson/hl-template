@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -17,7 +18,14 @@ from pathlib import Path
 
 from hl.cli import main as cli_main
 from hl.harness import freeze_policy, run_ablation, run_dev_eval, verify_frozen_manifest
-from hl.ledger import check_anti_tuning_guardrail, check_overfit_warning, load_trials
+from hl.ledger import (
+    check_anti_tuning_guardrail,
+    check_overfit_warning,
+    find_contrastive_pairs,
+    load_trace,
+    load_trials,
+)
+from hl.protocol import PolicyMetrics, SampleOutcome, TrialRecord
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TASKS_DIR = REPO_ROOT / "meta" / "tasks"
@@ -61,34 +69,42 @@ def _probe_episodic_and_trace_compactness(tmp: Path) -> MetaCheck:
         golden_path=golden,
         ledger_dir=ledger,
     )
-    # Run `hl failures` against the ledger containing 140-point trajectories
-    buf = io.StringIO()
+    buf_fail = io.StringIO()
+    buf_trace = io.StringIO()
     cwd_orig = Path.cwd()
     try:
-        # Temporarily evaluate formatting via CLI on a mini workspace pointing to ledger
-        import os
-
         ws = tmp / "ws_lander"
         ws.mkdir()
         (ws / "ledger").symlink_to(ledger)
         os.chdir(ws)
-        with redirect_stdout(buf):
+        with redirect_stdout(buf_fail):
             cli_main(["failures", "T0001", "--limit", "5"])
+        with redirect_stdout(buf_trace):
+            rc_trace = cli_main(["trace", "T0001", "lander-100", "--waypoints", "8"])
     finally:
         os.chdir(cwd_orig)
 
-    out_len = len(buf.getvalue())
-    ok = rep.record.n_samples == 20 and out_len < 3000 and "<list len=" in buf.getvalue()
+    fail_out = buf_fail.getvalue()
+    trace_out = buf_trace.getvalue()
+    ok = (
+        rep.record.n_samples == 20
+        and len(fail_out) < 3000
+        and "<list len=" in fail_out
+        and rc_trace == 0
+        and '"step": 139' in trace_out
+    )
     return MetaCheck(
         name="episodic_and_compact_traces",
         passed=ok,
-        detail=f"episodes={rep.record.n_samples}, hl_failures_chars={out_len} (cap <3000)",
+        detail=(
+            f"episodes={rep.record.n_samples}, hl_failures_chars={len(fail_out)} (cap <3000), "
+            f"hl_trace_rc={rc_trace}"
+        ),
     )
 
 
 def _probe_overfit_detection(tmp: Path) -> MetaCheck:
     ledger = tmp / "triage_ledger"
-    # Policy that memorizes ONLY training domains -> 100% train, ~0% val (massive gap!)
     pol = tmp / "overfit_triage.py"
     pol.write_text(
         """MEM = {
@@ -113,20 +129,31 @@ def decide(obs, s=None):
         golden_path=golden,
         ledger_dir=ledger,
     )
-    warn = check_overfit_warning(rep.record)
-    ok = (
-        rep.record.dev_train_score is not None
-        and rep.record.dev_val_score is not None
-        and rep.record.overfit_gap is not None
-        and rep.record.overfit_gap > 0.40
-        and warn is not None
+    warn_triage = check_overfit_warning(rep.record)
+
+    pm = PolicyMetrics(bytes=100, loc=5, ast_nodes=20, sha256="0" * 64)
+    benign_return = TrialRecord(
+        trial_id="T0001", timestamp_utc="", git_commit="", kind="tune", structure_tag="s",
+        hypothesis="", parent_id=None, dev_score=201.0, pass_rate=0.9, n_samples=30,
+        golden_passed=3, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=True,
+        status="kept", dev_train_score=205.0, dev_val_score=195.0, overfit_gap=10.0,
     )
+    neg_baseline = TrialRecord(
+        trial_id="T0001", timestamp_utc="", git_commit="", kind="explore", structure_tag="s",
+        hypothesis="", parent_id=None, dev_score=-109.0, pass_rate=0.03, n_samples=30,
+        golden_passed=0, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=False,
+        status="rejected_golden", dev_train_score=-91.0, dev_val_score=-145.0, overfit_gap=54.0,
+    )
+    warn_benign = check_overfit_warning(benign_return)
+    warn_neg = check_overfit_warning(neg_baseline)
+
+    ok = warn_triage is not None and warn_benign is None and warn_neg is None
     return MetaCheck(
         name="inner_overfit_detection",
         passed=ok,
         detail=(
-            f"train={rep.record.dev_train_score}, val={rep.record.dev_val_score}, "
-            f"gap={rep.record.overfit_gap}, warned={warn is not None}"
+            f"triage_warn={warn_triage is not None}, benign_return_warn={warn_benign is not None}, "
+            f"neg_baseline_warn={warn_neg is not None}"
         ),
     )
 
@@ -159,7 +186,6 @@ def _probe_ablation_isolation(tmp: Path) -> MetaCheck:
         adapter_path=TASKS_DIR / "shifting_triage.py",
         golden_path=golden,
     )
-    # var_ab should beat both var_a and var_b individually!
     va, vb, vab = variants
     ok = vab.dev_score > va.dev_score > b_ent.dev_score and vab.dev_score > vb.dev_score
     return MetaCheck(
@@ -218,6 +244,8 @@ def _probe_golden_and_freeze_integrity(tmp: Path) -> MetaCheck:
 """,
         encoding="utf-8",
     )
+    other = tmp / "other.py"
+    other.write_text("def decide(o, s=None): return 'Shipping', {}\n", encoding="utf-8")
     golden = tmp / "empty.json"
     golden.write_text("[]", encoding="utf-8")
     rep = run_dev_eval(
@@ -229,6 +257,15 @@ def _probe_golden_and_freeze_integrity(tmp: Path) -> MetaCheck:
         golden_path=golden,
         ledger_dir=ledger,
     )
+    # Non-best policy must be blocked unless allow_non_best=True
+    mismatch_blocked = False
+    try:
+        freeze_policy(
+            REPO_ROOT, "meta-bad", policy_path=other, ledger_dir=ledger, freeze_root=tmp / "freeze"
+        )
+    except ValueError:
+        mismatch_blocked = True
+
     exported = freeze_policy(
         REPO_ROOT, "meta-v1", policy_path=pol, ledger_dir=ledger, freeze_root=tmp / "freeze"
     )
@@ -239,11 +276,86 @@ def _probe_golden_and_freeze_integrity(tmp: Path) -> MetaCheck:
         verify_frozen_manifest(exported)
     except ValueError:
         tamper_caught = True
-    ok = rep.record.golden_passed == rep.record.golden_total and tamper_caught
+    ok = rep.record.golden_passed == rep.record.golden_total and mismatch_blocked and tamper_caught
     return MetaCheck(
         name="golden_and_tamper_proof_freeze",
         passed=ok,
-        detail=f"golden={rep.record.golden_passed}/{rep.record.golden_total}, tamper_caught={tamper_caught}",
+        detail=(
+            f"golden={rep.record.golden_passed}/{rep.record.golden_total}, "
+            f"mismatch_blocked={mismatch_blocked}, tamper_caught={tamper_caught}"
+        ),
+    )
+
+
+def _probe_mixed_contrastive_distance() -> MetaCheck:
+    outcomes = [
+        SampleOutcome(
+            sample_id="f1", passed=False, score=0.0, prediction="Receipts", target="Bills",
+            diagnostics={}, latency_ms=0.01, failure_tag="miss_bill",
+            obs_summary={"root_domain": "alpha.com", "from_local": "billing"}, split="val",
+        ),
+        SampleOutcome(
+            sample_id="f2", passed=False, score=0.0, prediction="Receipts", target="Shipping",
+            diagnostics={}, latency_ms=0.01, failure_tag="miss_ship",
+            obs_summary={"root_domain": "beta.com", "from_local": "tracking"}, split="train",
+        ),
+        SampleOutcome(
+            sample_id="p1", passed=True, score=1.0, prediction="Bills", target="Bills",
+            diagnostics={}, latency_ms=0.01, failure_tag=None,
+            obs_summary={"root_domain": "gamma.com", "from_local": "orders"}, split="train",
+        ),
+    ]
+    pairs = find_contrastive_pairs(outcomes, limit=5, split="val", tag="miss_bill")
+    ok = len(pairs) == 1 and pairs[0]["failure"].sample_id == "f1" and pairs[0]["distance"] == 1.0
+    return MetaCheck(
+        name="mixed_contrastive_distance",
+        passed=ok,
+        detail=f"pairs={len(pairs)}, dist={pairs[0]['distance'] if pairs else None}",
+    )
+
+
+def _probe_trace_order_and_diff_transparency(tmp: Path) -> MetaCheck:
+    ledger = tmp / "order_ledger"
+    p1 = tmp / "p1.py"
+    p2 = tmp / "p2.py"
+    p1.write_text(
+        "def decide(o, s=None): return 'Receipts', {'ranked': {'zeta': 3, 'alpha': 1, 'mid': 2}}\n",
+        encoding="utf-8",
+    )
+    p2.write_text(
+        "def decide(o, s=None): return ('Shipping' if 'shipped' in o['subject'].lower() else 'Receipts'), {}\n",
+        encoding="utf-8",
+    )
+    golden = tmp / "empty.json"
+    golden.write_text("[]", encoding="utf-8")
+    run_dev_eval(
+        REPO_ROOT, kind="explore", hypothesis="order check", policy_path=p1,
+        adapter_path=TASKS_DIR / "shifting_triage.py", golden_path=golden, ledger_dir=ledger,
+    )
+    run_dev_eval(
+        REPO_ROOT, kind="pivot", hypothesis="diff check", policy_path=p2,
+        adapter_path=TASKS_DIR / "shifting_triage.py", golden_path=golden, ledger_dir=ledger,
+    )
+    loaded = load_trace(ledger, "T0001")
+    keys_order = list(loaded[0].diagnostics["ranked"].keys())
+
+    buf = io.StringIO()
+    cwd_orig = Path.cwd()
+    try:
+        ws = tmp / "ws_diff"
+        ws.mkdir()
+        (ws / "ledger").symlink_to(ledger)
+        os.chdir(ws)
+        with redirect_stdout(buf):
+            cli_main(["diff", "T0001", "T0002", "--limit", "2"])
+    finally:
+        os.chdir(cwd_orig)
+    diff_out = buf.getvalue()
+    ok = keys_order == ["zeta", "alpha", "mid"] and "showing 2 of" in diff_out
+    return MetaCheck(
+        name="trace_order_and_diff_notice",
+        passed=ok,
+        detail=f"ranked_keys={keys_order}, has_truncation_notice={'showing 2 of' in diff_out}",
     )
 
 
@@ -261,6 +373,8 @@ def main(argv: list[str] | None = None) -> int:
             _probe_ablation_isolation(tmp),
             _probe_guardrail_and_compression_immunity(tmp),
             _probe_golden_and_freeze_integrity(tmp),
+            _probe_mixed_contrastive_distance(),
+            _probe_trace_order_and_diff_transparency(tmp),
         ]
 
     passed = sum(c.passed for c in checks)

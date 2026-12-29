@@ -144,3 +144,54 @@ def decide(obs, state=None):
     json_lines = (ledger_dir / "trials.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(json_lines) == 5
     assert json.loads(json_lines[0])["trial_id"] == "T0001"
+
+
+def test_episodic_run_sample_adapter(tmp_path: Path) -> None:
+    """Verify optional adapter.run_sample + 2-arg summarize_obs for multi-step environments."""
+    adapter = tmp_path / "episodic_adapter.py"
+    adapter.write_text(
+        """from hl.protocol import Sample
+
+def load_dev_samples():
+    return [Sample(sample_id="ep-1", obs={"start": 3}, target=3)]
+
+def load_golden_samples(_path):
+    return [Sample(sample_id="gold-ep-1", obs={"start": 2}, target=2)]
+
+def run_sample(policy_module, sample):
+    pos = int(sample.obs["start"])
+    steps = 0
+    state = {}
+    while pos > 0 and steps < 10:
+        act, _ = policy_module.decide({"pos": pos}, state)
+        pos -= int(act)
+        steps += 1
+    return {"final_pos": pos, "steps": steps}, {"trace": steps}, 0.05
+
+def score_sample(sample, prediction):
+    ok = prediction["final_pos"] == 0 and prediction["steps"] <= sample.target
+    return ok, 1.0 if ok else 0.0, None if ok else "slow"
+
+def summarize_obs(obs, prediction):
+    return {"start": obs["start"], "steps": prediction["steps"]}
+""",
+        encoding="utf-8",
+    )
+    policy = tmp_path / "step_policy.py"
+    policy.write_text("def decide(obs, state=None): return 1, {}\n", encoding="utf-8")
+    golden = tmp_path / "golden.json"
+    golden.write_text("[]", encoding="utf-8")
+
+    report = run_dev_eval(
+        REPO_ROOT,
+        kind="explore",
+        hypothesis="Episodic stepper test",
+        policy_path=policy,
+        adapter_path=adapter,
+        golden_path=golden,
+        ledger_dir=tmp_path / "ledger",
+    )
+    assert report.record.dev_score == 1.0
+    assert report.record.golden_passed == 1
+    assert report.outcomes[0].obs_summary == {"start": 3, "steps": 3}
+

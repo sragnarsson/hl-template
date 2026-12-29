@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import shutil
@@ -92,23 +93,32 @@ def evaluate_samples(
         raise AttributeError("Policy module must define `decide(obs, state=None) -> (pred, diag)`")
 
     outcomes: list[SampleOutcome] = []
+    has_runner = hasattr(adapter_module, "run_sample")
+    has_summarizer = hasattr(adapter_module, "summarize_obs")
+    summarizer_takes_pred = (
+        has_summarizer and len(inspect.signature(adapter_module.summarize_obs).parameters) >= 2
+    )
     for sample in samples:
-        state: dict[str, Any] = {}
-        t0 = time.perf_counter()
-        result = policy_module.decide(dict(sample.obs), state)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-        if isinstance(result, tuple) and len(result) == 2:
-            prediction, diagnostics = result
+        if has_runner:
+            prediction, diagnostics, elapsed_ms = adapter_module.run_sample(policy_module, sample)
         else:
-            prediction, diagnostics = result, {}
+            state: dict[str, Any] = {}
+            t0 = time.perf_counter()
+            result = policy_module.decide(dict(sample.obs), state)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+            if isinstance(result, tuple) and len(result) == 2:
+                prediction, diagnostics = result
+            else:
+                prediction, diagnostics = result, {}
 
         passed, score, failure_tag = adapter_module.score_sample(sample, prediction)
-        obs_summary = (
-            adapter_module.summarize_obs(sample.obs)
-            if hasattr(adapter_module, "summarize_obs")
-            else dict(sample.obs)
-        )
+        if summarizer_takes_pred:
+            obs_summary = adapter_module.summarize_obs(sample.obs, prediction)
+        elif has_summarizer:
+            obs_summary = adapter_module.summarize_obs(sample.obs)
+        else:
+            obs_summary = dict(sample.obs)
         outcomes.append(
             SampleOutcome(
                 sample_id=sample.sample_id,

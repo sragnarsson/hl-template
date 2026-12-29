@@ -7,6 +7,7 @@ Agents must NOT read or run this during search. Run only on frozen artifacts:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -29,6 +30,7 @@ def load_heldout_samples():
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Blind held-out referee for frozen HL policies")
     parser.add_argument("freeze_dir", type=Path, help="Path to frozen artifact dir (e.g. freeze/v1)")
+    parser.add_argument("--out-json", type=Path, default=None, help="Optional JSON summary output")
     args = parser.parse_args(argv)
 
     manifest = verify_frozen_manifest(args.freeze_dir)
@@ -38,12 +40,25 @@ def main(argv: list[str] | None = None) -> int:
     samples = load_heldout_samples()
     outcomes = evaluate_samples(policy_mod, _HeldoutAdapter, samples)
     mean_score = sum(o.score for o in outcomes) / max(1, len(outcomes))
-    pass_rate = sum(1 for o in outcomes if o.passed) / max(1, len(outcomes))
+    pass_count = sum(o.passed for o in outcomes)
+    pass_rate = pass_count / max(1, len(outcomes))
     p_bytes = manifest["policy_metrics"]["bytes"]
 
     print(f"Referee verified SHA-256 for '{manifest['name']}' ({p_bytes} B)")
     print(f"  Held-out score:     {mean_score:.4f}")
-    print(f"  Held-out pass rate: {pass_rate:.1%} ({sum(o.passed for o in outcomes)}/{len(outcomes)})")
+    print(f"  Held-out pass rate: {pass_rate:.1%} ({pass_count}/{len(outcomes)})")
+
+    if args.out_json is not None:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "name": manifest["name"],
+            "policy_bytes": p_bytes,
+            "heldout_score": round(mean_score, 6),
+            "heldout_pass_rate": round(pass_rate, 6),
+            "passed": pass_count,
+            "total": len(outcomes),
+        }
+        args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return 0
 
 

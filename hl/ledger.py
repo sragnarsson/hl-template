@@ -1,4 +1,4 @@
-"""Append-only HL ledger, contrastive diffing, and 2-round anti-tuning guardrail."""
+"""Append-only HL ledger, contrastive diffing, compact formatting, and guardrails."""
 
 from __future__ import annotations
 
@@ -17,6 +17,9 @@ SUMMARY_COLUMNS = [
     "kind",
     "structure_tag",
     "dev_score",
+    "dev_train_score",
+    "dev_val_score",
+    "overfit_gap",
     "pass_rate",
     "golden_passed",
     "golden_total",
@@ -53,6 +56,44 @@ class GuardrailStatus:
     message: str
 
 
+def compact_value(val: Any, *, max_str: int = 80, max_list: int = 4, depth: int = 0) -> Any:
+    """Summarize large nested traces (e.g., 140-pt trajectories) to keep CLI output token-safe."""
+    if depth >= 3:
+        text = repr(val)
+        return text if len(text) <= max_str else text[: max_str - 3] + "..."
+    if isinstance(val, str):
+        return val if len(val) <= max_str else val[: max_str - 3] + "..."
+    if isinstance(val, list):
+        if len(val) <= max_list:
+            return [compact_value(x, max_str=max_str, max_list=max_list, depth=depth + 1) for x in val]
+        head = compact_value(val[0], max_str=24, max_list=3, depth=depth + 1)
+        tail = compact_value(val[-1], max_str=24, max_list=3, depth=depth + 1)
+        return f"<list len={len(val)} {head!r}..{tail!r}>"
+    if isinstance(val, dict):
+        items = list(val.items())
+        out = {
+            str(k): compact_value(v, max_str=max_str, max_list=max_list, depth=depth + 1)
+            for k, v in items[:6]
+        }
+        if len(items) > 6:
+            out["..."] = f"+{len(items) - 6}"
+        return out
+    return val
+
+
+def check_overfit_warning(record: TrialRecord, max_gap: float = 0.08) -> str | None:
+    """Warn when internal dev-train vs dev-val generalization gap exceeds threshold."""
+    if record.dev_train_score is None or record.dev_val_score is None or record.overfit_gap is None:
+        return None
+    if record.overfit_gap > max_gap:
+        return (
+            f"OVERFIT WARNING: dev_train={record.dev_train_score:.4f} vs "
+            f"dev_val={record.dev_val_score:.4f} (gap=+{record.overfit_gap:.4f} > {max_gap:.2f}). "
+            "Check for sender/seed memorization before freezing."
+        )
+    return None
+
+
 def trials_path(ledger_dir: Path) -> Path:
     return ledger_dir / "trials.jsonl"
 
@@ -86,7 +127,6 @@ def best_valid_trial(trials: list[TrialRecord]) -> TrialRecord | None:
     valid = [t for t in trials if t.status != "rejected_golden"]
     if not valid:
         return None
-    # Higher score wins; ties favor smaller byte footprint (compression preference).
     return max(valid, key=lambda t: (round(t.dev_score, 9), -t.policy.bytes))
 
 
@@ -118,6 +158,9 @@ def _rewrite_summary_csv(ledger_dir: Path, trials: list[TrialRecord]) -> None:
                     "kind": t.kind,
                     "structure_tag": t.structure_tag,
                     "dev_score": f"{t.dev_score:.6f}",
+                    "dev_train_score": "" if t.dev_train_score is None else f"{t.dev_train_score:.6f}",
+                    "dev_val_score": "" if t.dev_val_score is None else f"{t.dev_val_score:.6f}",
+                    "overfit_gap": "" if t.overfit_gap is None else f"{t.overfit_gap:.6f}",
                     "pass_rate": f"{t.pass_rate:.6f}",
                     "golden_passed": t.golden_passed,
                     "golden_total": t.golden_total,
@@ -206,7 +249,6 @@ def check_anti_tuning_guardrail(
         if record.kind == "tune":
             consecutive += 1
         elif record.kind == "compress":
-            # Compression passes do not reset or increment structural tuning count.
             continue
         else:
             break

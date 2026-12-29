@@ -32,13 +32,16 @@ class SampleOutcome:
     latency_ms: float
     failure_tag: str | None = None
     obs_summary: dict[str, Any] = field(default_factory=dict)
+    split: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SampleOutcome:
-        return cls(**data)
+        payload = dict(data)
+        payload.setdefault("split", None)
+        return cls(**payload)
 
 
 @dataclass(frozen=True)
@@ -78,15 +81,20 @@ class TrialRecord:
     policy: PolicyMetrics
     is_new_best: bool
     status: TrialStatus
+    dev_train_score: float | None = None
+    dev_val_score: float | None = None
+    overfit_gap: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        return data
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TrialRecord:
         payload = dict(data)
         payload["policy"] = PolicyMetrics.from_dict(payload["policy"])
+        payload.setdefault("dev_train_score", None)
+        payload.setdefault("dev_val_score", None)
+        payload.setdefault("overfit_gap", None)
         return cls(**payload)
 
 

@@ -37,5 +37,5 @@ Always maintain two records:
 | 3–5 proposals make nearly identical decisions on similar inputs | Pick one input where two rules *should* diverge, trace both, and find where the signal was erased before the decision step. Record unique wins and losses of each. |
 | 2 consecutive rounds only re-order/re-weight existing candidates | Count how many failures do not even contain the right answer in the candidate set. Hold decision logic fixed and change feature extraction or candidate generation. |
 | Adding an observation hurts score, removing it also hurts score | Hold all other steps fixed and test using that observation at different stages. Separate new-information gain from capacity/noise interference. |
-| Combining improvements `A` and `B` makes gains unstable | Run a 2×2 ablation (`none`, `A`, `B`, `A+B`) on identical inputs at exact deployment precision. Check how many unique fixes survive. |
-| Small-split gain reverses on full dev / deployment conditions | Change only the single most likely mismatched condition first. Pause tuning in that direction until the reversal cause is isolated. |
+| Combining improvements `A` and `B` makes gains unstable | Run `uv run hl ablate --base base.py a.py b.py ab.py` on identical inputs at exact deployment precision. Keep only mechanisms that retain unique fixes. |
+| `OVERFIT WARNING` (`dev_train - dev_val > 0.08`) or small-split gain reverses | Pause tuning immediately; replace sender/seed-specific rules with generalizable intent, header, or physics signals before freezing. |

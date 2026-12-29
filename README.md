@@ -73,12 +73,27 @@ uv run hl diff <best_a> <best_b>
 # Merge winner, compress, and start round 2 from the winner
 ```
 
+## Meta-HL: Evolving `hl-template` Itself
+
+You can apply Heuristic Learning directly to **`hl-template` itself** (`hl/*.py`, `AGENTS.md`, `SKILL.md`) with zero third-party repos:
+
+```bash
+# Score the template repo across 6 deterministic meta-probes (lunar_physics + shifting_triage)
+uv run python meta/evaluate_template.py
+
+# Run controlled 2x2 / multi-variant ablations on any task
+uv run hl ablate --base policy_base.py policy_a.py policy_b.py policy_ab.py
+```
+
+See [`meta/README.md`](meta/README.md) for the live A/B agent meta-tournament protocol comparing two branches of `hl-template` on identical tasks and trial budgets.
+
 ## Directory Layout
 
 - `AGENTS.md` — concise operating manual for local & cloud coding agents.
 - `.agents/environment.json` — idempotent `uv` environment setup.
 - `.agents/skills/explore-policy/SKILL.md` — reusable Heuristic Learning protocol & trigger→probe table.
 - `hl/` — core HL framework (`protocol.py`, `ledger.py`, `harness.py`, `cli.py`).
+- `meta/` — Meta-HL self-evaluation harness (`evaluate_template.py`, `tasks/lunar_physics.py`, `tasks/shifting_triage.py`).
 - `task/` — swappable domain adapter & `golden.json` regressions.
 - `policy/` — runtime-only code policy (`current.py`).
 - `ledger/` — persistent memory (`trials.jsonl`, `summary.csv`, `failed_directions.md`, `meta_rules.md`).

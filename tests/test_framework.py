@@ -195,3 +195,60 @@ def summarize_obs(obs, prediction):
     assert report.record.golden_passed == 1
     assert report.outcomes[0].obs_summary == {"start": 3, "steps": 3}
 
+
+def test_compact_value_overfit_warning_and_ablation(tmp_path: Path) -> None:
+    from hl.harness import run_ablation
+    from hl.ledger import check_overfit_warning, compact_value
+
+    # 1. Compact value summarizes long trajectory lists
+    big = {"trajectory": [[i, i * 0.1] for i in range(140)], "note": "x" * 200}
+    compacted = compact_value(big)
+    assert isinstance(compacted["trajectory"], str)
+    assert "len=140" in compacted["trajectory"]
+    assert len(compacted["note"]) == 80
+
+    # 2. Inner train/val split detects sender memorization overfit gap
+    overfit_pol = tmp_path / "mem.py"
+    overfit_pol.write_text(
+        """M = {'parcelco.com':'Shipping','shopfast.com':'Receipts','grocerly.com':'Receipts',
+'bankone.com':'Auth & Alerts','utilgrid.com':'Bills','dailybrief.io':'Newsletters',
+'techdigest.io':'Newsletters','cloudid.com':'AI & Dev','modelhub.ai':'AI & Dev'}
+def decide(o, s=None): return M.get(o['root_domain'], 'Receipts'), {}
+""",
+        encoding="utf-8",
+    )
+    golden = tmp_path / "empty.json"
+    golden.write_text("[]", encoding="utf-8")
+    rep = run_dev_eval(
+        REPO_ROOT,
+        kind="explore",
+        hypothesis="Memorize train domains",
+        policy_path=overfit_pol,
+        adapter_path=REPO_ROOT / "meta" / "tasks" / "shifting_triage.py",
+        golden_path=golden,
+        ledger_dir=tmp_path / "ledger",
+    )
+    assert rep.record.overfit_gap is not None and rep.record.overfit_gap > 0.4
+    assert check_overfit_warning(rep.record) is not None
+
+    # 3. Ablation isolates unique fixes per variant
+    base = tmp_path / "b.py"
+    va = tmp_path / "va.py"
+    vb = tmp_path / "vb.py"
+    base.write_text("def decide(o, s=None): return 'Receipts', {}\n", encoding="utf-8")
+    va.write_text("def decide(o, s=None): return ('Shipping' if 'shipped' in o['subject'].lower() else 'Receipts'), {}\n", encoding="utf-8")
+    vb.write_text("def decide(o, s=None): return ('Bills' if 'billing' in o['subject'].lower() else 'Receipts'), {}\n", encoding="utf-8")
+    b_ent, vars_out = run_ablation(
+        REPO_ROOT,
+        base,
+        [va, vb],
+        adapter_path=REPO_ROOT / "meta" / "tasks" / "shifting_triage.py",
+        golden_path=golden,
+    )
+    assert vars_out[0].delta_vs_base > 0
+    assert vars_out[1].delta_vs_base > 0
+    assert len(vars_out[0].unique_fixes) > 0
+    assert len(vars_out[1].unique_fixes) > 0
+    assert b_ent.delta_vs_base == 0.0
+
+

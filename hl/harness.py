@@ -1,4 +1,4 @@
-"""Evaluation harness, policy complexity profiler, and SHA-256 freeze/verify utilities."""
+"""Evaluation harness, policy complexity profiler, ablation runner, and SHA-256 freeze/verify."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import math
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -26,6 +27,24 @@ from hl.protocol import (
     TrialRecord,
     TrialStatus,
 )
+
+
+@dataclass(frozen=True)
+class AblationEntry:
+    """Comparison metrics for a single policy variant in `hl ablate`."""
+
+    name: str
+    path: str
+    dev_score: float
+    delta_vs_base: float
+    pass_rate: float
+    golden_passed: int
+    golden_total: int
+    bytes: int
+    ast_nodes: int
+    fixed_ids: list[str]
+    regressed_ids: list[str]
+    unique_fixes: list[str]
 
 
 def sha256_file(path: Path) -> str:
@@ -119,6 +138,7 @@ def evaluate_samples(
             obs_summary = adapter_module.summarize_obs(sample.obs)
         else:
             obs_summary = dict(sample.obs)
+        split_tag = sample.metadata.get("split") if isinstance(sample.metadata, dict) else None
         outcomes.append(
             SampleOutcome(
                 sample_id=sample.sample_id,
@@ -130,9 +150,20 @@ def evaluate_samples(
                 latency_ms=round(elapsed_ms, 4),
                 failure_tag=failure_tag,
                 obs_summary=obs_summary,
+                split=str(split_tag) if split_tag is not None else None,
             )
         )
     return outcomes
+
+
+def _split_scores(outcomes: list[SampleOutcome]) -> tuple[float | None, float | None, float | None]:
+    train = [o.score for o in outcomes if o.split == "train"]
+    val = [o.score for o in outcomes if o.split == "val"]
+    if not train or not val:
+        return None, None, None
+    tr_mean = sum(train) / len(train)
+    va_mean = sum(val) / len(val)
+    return round(tr_mean, 6), round(va_mean, 6), round(tr_mean - va_mean, 6)
 
 
 def run_dev_eval(
@@ -163,6 +194,7 @@ def run_dev_eval(
     golden_failures = [o for o in golden_outcomes if not o.passed]
 
     dev_score = sum(o.score for o in dev_outcomes) / max(1, len(dev_outcomes))
+    dev_train_score, dev_val_score, overfit_gap = _split_scores(dev_outcomes)
     pass_rate = sum(1 for o in dev_outcomes if o.passed) / max(1, len(dev_outcomes))
     p95_latency = _percentile([o.latency_ms for o in dev_outcomes], 0.95)
     metrics = measure_policy(policy_path)
@@ -204,12 +236,86 @@ def run_dev_eval(
         policy=metrics,
         is_new_best=is_new_best,
         status=status,
+        dev_train_score=dev_train_score,
+        dev_val_score=dev_val_score,
+        overfit_gap=overfit_gap,
     )
 
     if not dry_run:
         append_trial(ledger_dir, record, dev_outcomes)
 
     return EvalReport(record=record, outcomes=dev_outcomes, golden_failures=golden_failures)
+
+
+def run_ablation(
+    repo_root: Path,
+    base_policy: Path,
+    variant_policies: list[Path],
+    *,
+    adapter_path: Path | None = None,
+    golden_path: Path | None = None,
+) -> tuple[AblationEntry, list[AblationEntry]]:
+    """Run controlled multi-variant ablation on identical dev + golden splits."""
+    adapter_path = adapter_path or (repo_root / "task" / "adapter.py")
+    golden_path = golden_path or (repo_root / "task" / "golden.json")
+    adapter_mod = load_module_from_path("hl_ablate_adapter", adapter_path)
+    dev_samples: list[Sample] = adapter_mod.load_dev_samples()
+    golden_samples: list[Sample] = adapter_mod.load_golden_samples(golden_path)
+
+    def _eval_one(idx: int, path: Path) -> tuple[PolicyMetrics, list[SampleOutcome], int]:
+        mod = load_module_from_path(f"hl_ablate_pol_{idx}", path)
+        dev_out = evaluate_samples(mod, adapter_mod, dev_samples)
+        gold_out = evaluate_samples(mod, adapter_mod, golden_samples)
+        gold_ok = sum(1 for o in gold_out if o.passed)
+        return measure_policy(path), dev_out, gold_ok
+
+    base_m, base_out, base_gold = _eval_one(0, base_policy)
+    base_score = sum(o.score for o in base_out) / max(1, len(base_out))
+    base_pass_map = {o.sample_id: o.passed for o in base_out}
+    base_entry = AblationEntry(
+        name=base_policy.stem,
+        path=str(base_policy),
+        dev_score=round(base_score, 6),
+        delta_vs_base=0.0,
+        pass_rate=round(sum(base_pass_map.values()) / max(1, len(base_out)), 6),
+        golden_passed=base_gold,
+        golden_total=len(golden_samples),
+        bytes=base_m.bytes,
+        ast_nodes=base_m.ast_nodes,
+        fixed_ids=[],
+        regressed_ids=[],
+        unique_fixes=[],
+    )
+
+    raw_variants = []
+    for idx, vpath in enumerate(variant_policies, start=1):
+        vm, vout, vgold = _eval_one(idx, vpath)
+        vscore = sum(o.score for o in vout) / max(1, len(vout))
+        fixed = [o.sample_id for o in vout if o.passed and not base_pass_map[o.sample_id]]
+        regressed = [o.sample_id for o in vout if not o.passed and base_pass_map[o.sample_id]]
+        raw_variants.append((vpath, vm, vout, vgold, vscore, fixed, regressed))
+
+    entries: list[AblationEntry] = []
+    for i, (vpath, vm, vout, vgold, vscore, fixed, regressed) in enumerate(raw_variants):
+        others_fixed = set().union(*(set(rv[5]) for j, rv in enumerate(raw_variants) if j != i))
+        unique = sorted(set(fixed) - others_fixed)
+        entries.append(
+            AblationEntry(
+                name=vpath.stem,
+                path=str(vpath),
+                dev_score=round(vscore, 6),
+                delta_vs_base=round(vscore - base_score, 6),
+                pass_rate=round(sum(1 for o in vout if o.passed) / max(1, len(vout)), 6),
+                golden_passed=vgold,
+                golden_total=len(golden_samples),
+                bytes=vm.bytes,
+                ast_nodes=vm.ast_nodes,
+                fixed_ids=fixed,
+                regressed_ids=regressed,
+                unique_fixes=unique,
+            )
+        )
+    return base_entry, entries
 
 
 def freeze_policy(

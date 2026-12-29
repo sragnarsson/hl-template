@@ -1,0 +1,19 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local scratch & heavy traces (keep ledger/trials.jsonl, summary.csv, failed_directions.md, meta_rules.md tracked)
+ledger/traces/
+runs/
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+colab_adc.json

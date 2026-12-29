@@ -1,0 +1,38 @@
+[
+  {
+    "sample_id": "gold-001-clear-fast",
+    "obs": {
+      "energy": 0.9,
+      "noise": 0.1,
+      "drift": 0.05
+    },
+    "target": "fast_path",
+    "metadata": {
+      "note": "High energy, low noise, negligible drift must stay fast_path"
+    }
+  },
+  {
+    "sample_id": "gold-002-low-energy-escalate",
+    "obs": {
+      "energy": 0.1,
+      "noise": 0.2,
+      "drift": 0.0
+    },
+    "target": "escalate",
+    "metadata": {
+      "note": "Very low energy must always escalate"
+    }
+  },
+  {
+    "sample_id": "gold-003-ambiguous-verify",
+    "obs": {
+      "energy": 0.5,
+      "noise": 0.45,
+      "drift": 0.2
+    },
+    "target": "verify_path",
+    "metadata": {
+      "note": "Mid-range ambiguous signal must route to verify_path"
+    }
+  }
+]

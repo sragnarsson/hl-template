@@ -652,3 +652,87 @@ def test_v5_formal_firewall_and_wire_surgery(
     bad_out = check_equivalence_and_ops(m_bad, lambda o: o["x"] + 1, [{"x": 5}], max_ops=2, ban_branches=True)
     assert any(not o.passed for o in bad_out)
 
+
+def test_v6_zero_gap_lifters_concepts_olog_poly(tmp_path: Path) -> None:
+    import types
+
+    from hl.formal import (
+        Mat2,
+        OlogSchema,
+        OrderedPair,
+        PolyMode,
+        PolySpec,
+        check_eop_concept,
+        check_olog_and_poly,
+    )
+    from hl.lift import (
+        BitVecParam,
+        PolicyLiftError,
+        lift_policy_to_lean_bitvec,
+        lift_policy_to_quint,
+    )
+    from hl.protocol import Sample
+
+    # 1. Lean lifter accepts straight-line BitVec AST and rejects branches
+    lean_src = lift_policy_to_lean_bitvec(
+        "def decide(obs, s=None):\n    x = obs['a'] ^ obs['b']\n    return x >> 2, {}\n",
+        [BitVecParam("a", 8), BitVecParam("b", 8)],
+        spec_lean_body="  (a.setWidth 64) ^^^ (b.setWidth 64)",
+    )
+    assert "BitVec.sshiftRight" in lean_src and "bv_decide" in lean_src and "#print axioms" in lean_src
+    with pytest.raises(PolicyLiftError):
+        lift_policy_to_lean_bitvec(
+            "def decide(obs, s=None):\n    return (1 if obs['a'] else 0), {}\n",
+            [BitVecParam("a", 8)],
+            spec_lean_body="  (0 : BitVec 64)",
+        )
+
+    # 2. Quint lifter handles tuple unpack, nullable string checks, and rejects loops
+    obs_fields = {"ev": "str", "h": "str_nullable", "actor": "str"}
+    q_src = lift_policy_to_quint(
+        "def decide(obs, s=None):\n"
+        "    ev, h = obs['ev'], obs['h']\n"
+        "    return ('grant' if (ev in ('renew', 'release') and h is not None and obs['actor'] == h) else 'deny'), {}\n",
+        obs_fields,
+    )
+    assert 'Set("renew", "release").contains(ev)' in q_src
+    assert '(h != "")' in q_src
+    with pytest.raises(PolicyLiftError):
+        lift_policy_to_quint("def decide(obs, s=None):\n    for _ in (1,):\n        pass\n    return 'deny', {}\n", obs_fields)
+
+    # 3. EoP Mat2 non-commutative monoid + OrderedPair strict-weak-order stability
+    c = [0]
+    a, b = Mat2(1, 1, 0, 1, c), Mat2(1, 0, 1, 1, c)
+    assert (a * b) != (b * a) and c[0] == 2
+    res = check_eop_concept(
+        types.SimpleNamespace(decide=lambda o, s=None: (o["a"] * o["b"], {})),
+        [("nc", {"a": a, "b": b}, Mat2(2, 1, 1, 1), c, 1)],
+    )
+    assert res[0].passed
+    p1, p2 = OrderedPair(1, "first", c), OrderedPair(1, "second", c)
+    assert p1 == p2 and not p1.full_eq(p2)
+
+    # 4. OlogSchema + PolySpec enforcement
+    olog = OlogSchema(
+        fields={"who": ("IC", str), "score": ("Quality", int)},
+        path_equations={"high_accepts": lambda o, p: p == "accept" if o["score"] >= 8 else True},
+    )
+    poly = PolySpec(
+        initial_mode="S0",
+        modes={"S0": PolyMode(frozenset({"go"}), frozenset({"S1"}), frozenset({"x"}))},
+    )
+    r_olog = check_olog_and_poly(
+        types.SimpleNamespace(decide=lambda o, s=None: ("accept" if o["score"] >= 8 else "wait", {})),
+        [Sample("s1", {"who": "a", "score": 9}, "accept"), Sample("s2", {"who": "b", "score": 2}, "wait")],
+        olog=olog,
+    )
+    assert all(o.passed for o in r_olog)
+    r_poly_bad = check_olog_and_poly(
+        types.SimpleNamespace(decide=lambda o, s=None: ("bad", {})),
+        [],
+        poly=poly,
+        episodes=[[{"x": 1}]],
+    )
+    assert not r_poly_bad[0].passed and r_poly_bad[0].failure_tag == "poly_mode_violation"
+
+

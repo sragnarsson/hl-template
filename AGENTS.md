@@ -16,7 +16,7 @@ This repository uses **Heuristic Learning (HL)**: an offline coding agent iterat
 uv sync                                                           # Install dev dependencies
 uv run pytest                                                     # Framework unit & integration tests
 uv run ruff check .                                               # Lint check
-uv run python meta/evaluate_template.py                           # Meta-HL harness self-audit (14 probes)
+uv run python meta/evaluate_template.py                           # Meta-HL harness self-audit (18 probes; live Lean 4 & Quint if installed)
 uv run hl eval --kind explore --hypothesis "Baseline"             # Exit 1 on golden/invariant fail (--allow-gate-fail); exit 2 on AST; --dry-run preflight
 uv run hl status                                                  # Best trial, pass rates, invariants, overfit gaps, 2-round guardrail
 uv run hl failures --split val --tag <tag>                        # Contrastive pairs, invariant counterexamples & collapsed-wire contrast
@@ -30,7 +30,7 @@ uv run hl freeze v1                                               # AST + SHA-25
 ## Non-Negotiable HL Invariants
 1. **Sealed referee & AST firewall:** NEVER read, inspect, edit, or execute anything inside `referee/` during search. Policies pass a static pure-stdlib AST firewall (no `open`/`eval`/`exec`/`subprocess`/`os`/`referee` refs; extend safely via adapter `ALLOWED_IMPORTS`).
 2. **Pure runtime code:** `policy/current.py` must be deterministic, self-contained, and make zero LLM or neural-net calls. Optionally emit `diagnostics["wires"]` during exploration (strip before `--kind compress`) for collapsed-wire contrast in `hl failures`.
-3. **Formal gates (`hl/formal.py`):** Adapters may enforce `check_invariants(policy_mod)` (BFO IC-symmetry, BFS state-invariants, `TrackedInt` equivalence/op contracts) and EoP caps (`MAX_AST_NODES`, `MAX_POLICY_BYTES`, `MAX_P95_MS`). Violations mark the trial `rejected_invariant`.
+3. **Formal gates (`hl/formal.py`, `hl/lift.py`):** Adapters may enforce `check_invariants(policy_mod)` (BFO `OlogSchema`/`PolySpec`, `Mat2`/`OrderedPair` EoP concepts, BFS state-invariants, `TrackedInt` ops), EoP caps (`MAX_AST_NODES`, `MAX_POLICY_BYTES`, `MAX_P95_MS`), and zero-translation-gap **Lean 4 `bv_decide`** / **Quint Apalache** proofs (`verify_lean_bitvec`, `verify_quint_spec`).
 4. **One hypothesis per trial:** Record what you expect to change *before* running `uv run hl eval`. Log falsified ideas in `@ledger/failed_directions.md`.
 5. **2-round anti-tuning cap:** After 2 consecutive `--kind tune` rounds inside the same structure, pause, state the shared assumption in `@PLAN.md`, and run a falsifying probe or `--kind pivot`.
 6. **Heed `OVERFIT WARNING`:** When `dev_train - dev_val` exceeds `12%` relative (`max(1, |train|, |val|)`), check for train-split memorization or brittle thresholds before freezing.

@@ -4,8 +4,8 @@
 
 ## Two Ways to Run Meta-HL
 
-### 1. Fast Deterministic Harness Audit (<1s)
-Scores `hl-template` across **14 meta-probes** spanning 4 orthogonal regimes (`lunar_physics`, `shifting_triage`, `protocol_lease`, `bitvec_superopt`) plus AST purity firewall, BFO IC-symmetry, EoP resource caps, shortest BFS counterexample traces, and collapsed-wire contrast isolation:
+### 1. Fast Deterministic Harness Audit
+Scores `hl-template` across **18 meta-probes** spanning 4 orthogonal regimes (`lunar_physics`, `shifting_triage`, `protocol_lease`, `bitvec_superopt`), AST purity firewall, EoP resource caps & algebraic concepts (`Mat2`, `OrderedPair`), typed BFO-Olog/`Poly` contracts, collapsed-wire contrast isolation, and zero-translation-gap **Lean 4 `bv_decide`** + **Quint/Apalache inductive verification** (`hl/lift.py`):
 
 ```bash
 uv run python meta/evaluate_template.py

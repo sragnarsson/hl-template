@@ -369,4 +369,145 @@ def test_pr3_meta_hl_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caps
     assert '"step": 139' in trace_out
 
 
+def test_pr4_meta_hl_v4_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hl.cli import _downsample_diag
+    from hl.cli import main as cli_main
+    from hl.harness import restore_policy, sha256_file
+    from hl.ledger import check_overfit_warning, downsample_sequence, policy_snapshot_path
+    from hl.protocol import PolicyMetrics, TrialRecord
 
+    # 1. Constant-tail trimming edge cases + coordinate vector safety
+    padded = list(range(10)) + [99, 99, 99, 99]
+    trimmed = downsample_sequence(padded, waypoints=6)
+    assert trimmed[-1]["step"] == 10
+    assert trimmed[-1]["repeated_until_step"] == 13
+    untrimmed = downsample_sequence(padded, waypoints=6, trim_constant_tail=False)
+    assert untrimmed[-1]["step"] == 13
+    assert "repeated_until_step" not in untrimmed[-1]
+    short_tail = [1, 2, 3, 4, 4]  # only 1 repeated trailing step -> do not trim
+    assert "repeated_until_step" not in downsample_sequence(short_tail, waypoints=5)[-1]
+    all_same = downsample_sequence([7, 7, 7, 7], waypoints=4)
+    assert len(all_same) == 1 and all_same[0]["repeated_until_step"] == 3
+    assert _downsample_diag([0.0, 0.0, 0.0], waypoints=4) == [0.0, 0.0, 0.0]
+
+    # 2. Crash sign-crossing suppression + stress-split regime messaging
+    pm = PolicyMetrics(bytes=100, loc=4, ast_nodes=10, sha256="b" * 64)
+    crash_sign_cross = TrialRecord(
+        trial_id="T0001", timestamp_utc="", git_commit="", kind="pivot", structure_tag="s",
+        hypothesis="", parent_id=None, dev_score=18.93, pass_rate=0.40, n_samples=30,
+        golden_passed=1, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=False,
+        status="rejected_golden", dev_train_score=45.49, dev_val_score=-34.19, overfit_gap=79.68,
+    )
+    assert check_overfit_warning(crash_sign_cross) is None
+
+    stress_adapter = tmp_path / "stress_adapter.py"
+    stress_adapter.write_text(
+        """from hl.protocol import Sample
+SPLIT_REGIME = "stress"
+
+def load_dev_samples():
+    return [
+        Sample("tr-0", {"x": 1}, "ok", {"split": "train"}),
+        Sample("va-0", {"x": 2}, "ok", {"split": "val"}),
+    ]
+
+def load_golden_samples(_path):
+    return [Sample("g-0", {"x": 1}, "ok")]
+
+def score_sample(sample, pred):
+    ok = pred["label"] == sample.target
+    score = 1.0 if ok else 0.0
+    return ok, score, None if ok else "miss"
+""",
+        encoding="utf-8",
+    )
+    pol_good = tmp_path / "good.py"
+    pol_good.write_text(
+        "def decide(o, s=None):\n"
+        "    return {'label': 'ok', 'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5, 'f': 6, "
+        "'fuel_cost': 12.5, 'steps': 42}, {}\n",
+        encoding="utf-8",
+    )
+    pol_stress_fail = tmp_path / "stress_fail.py"
+    pol_stress_fail.write_text(
+        "def decide(o, s=None):\n"
+        "    lbl = 'ok' if o['x'] == 1 else 'bad'\n"
+        "    return {'label': lbl, 'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5, 'f': 6, "
+        "'fuel_cost': 25.0, 'steps': 88}, {}\n",
+        encoding="utf-8",
+    )
+    pol_bad_gold = tmp_path / "bad_gold.py"
+    pol_bad_gold.write_text(
+        "def decide(o, s=None):\n"
+        "    return {'label': 'bad', 'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5, 'f': 6, "
+        "'fuel_cost': 99.0, 'steps': 140}, {}\n",
+        encoding="utf-8",
+    )
+    pol_dir = tmp_path / "policy"
+    pol_dir.mkdir()
+    cur_pol = pol_dir / "current.py"
+    cur_pol.write_bytes(pol_good.read_bytes())
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    (task_dir / "adapter.py").write_bytes(stress_adapter.read_bytes())
+    (task_dir / "golden.json").write_text("[]", encoding="utf-8")
+
+    # 3. CLI eval (--structure-tag alias), snapshot creation, stress warning, diff detail, failures hint
+    monkeypatch.chdir(tmp_path)
+    assert cli_main(["eval", "--kind", "explore", "--structure-tag", "s1", "--hypothesis", "good"]) == 0
+    capsys.readouterr()
+
+    cur_pol.write_bytes(pol_stress_fail.read_bytes())
+    assert cli_main(["eval", "--kind", "pivot", "--structure", "s2", "--hypothesis", "stress"]) == 0
+    stress_out = capsys.readouterr().out
+    assert "STRESS-SPLIT GAP" in stress_out and "OVERFIT WARNING" not in stress_out
+
+    cur_pol.write_bytes(pol_bad_gold.read_bytes())
+    assert cli_main(["eval", "--kind", "tune", "--structure", "s2", "--hypothesis", "bad", "--allow-golden-fail"]) == 0
+    capsys.readouterr()
+
+    assert policy_snapshot_path(tmp_path / "ledger", "T0001").exists()
+    assert policy_snapshot_path(tmp_path / "ledger", "T0002").exists()
+    assert policy_snapshot_path(tmp_path / "ledger", "T0003").exists()
+
+    # diff shows keys 8 & 9 (fuel_cost, steps)
+    assert cli_main(["diff", "T0003", "T0001"]) == 0
+    diff_out = capsys.readouterr().out
+    assert "fuel_cost" in diff_out and "steps" in diff_out
+
+    # failures supports --trial and prints --limit hint on truncation
+    assert cli_main(["failures", "--trial", "T0003", "--limit", "1"]) == 0
+    fail_out = capsys.readouterr().out
+    assert "use --limit N" in fail_out
+
+    # 4. Force freeze provenance (matched_trial_id + forced)
+    assert cli_main(["freeze", "forced-t3", "--force"]) == 0
+    freeze_out = capsys.readouterr().out
+    assert "matched=T0003" in freeze_out
+    mf = json.loads((tmp_path / "freeze" / "forced-t3" / "manifest.json").read_text(encoding="utf-8"))
+    assert mf["matched_trial_id"] == "T0003"
+    assert mf["matches_best_dev_trial"] is False
+    assert mf["forced"] is True
+
+    # 5. hl restore best / best-raw / T0003 + hl ablate trial IDs + tamper check
+    assert cli_main(["restore", "best"]) == 0
+    assert sha256_file(cur_pol) == sha256_file(pol_good)
+    capsys.readouterr()
+
+    assert cli_main(["restore", "best-raw"]) == 0
+    assert sha256_file(cur_pol) == sha256_file(pol_good)
+    capsys.readouterr()
+
+    assert cli_main(["restore", "T0003"]) == 0
+    assert sha256_file(cur_pol) == sha256_file(pol_bad_gold)
+    capsys.readouterr()
+
+    assert cli_main(["ablate", "--base", "T0003", "T0001", "T0002"]) == 0
+    abl_out = capsys.readouterr().out
+    assert "T0003" in abl_out and "T0001" in abl_out and "T0002" in abl_out
+
+    policy_snapshot_path(tmp_path / "ledger", "T0001").write_text("# tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Snapshot SHA-256 mismatch"):
+        restore_policy(tmp_path, "T0001")

@@ -1,4 +1,4 @@
-"""Meta-HL evaluator: scores `hl-template` itself across 8 real-world harness probes.
+"""Meta-HL evaluator: scores `hl-template` itself across 10 real-world harness probes.
 
 Run:
     uv run python meta/evaluate_template.py
@@ -17,13 +17,21 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from hl.cli import main as cli_main
-from hl.harness import freeze_policy, run_ablation, run_dev_eval, verify_frozen_manifest
+from hl.harness import (
+    freeze_policy,
+    restore_policy,
+    run_ablation,
+    run_dev_eval,
+    sha256_file,
+    verify_frozen_manifest,
+)
 from hl.ledger import (
     check_anti_tuning_guardrail,
     check_overfit_warning,
     find_contrastive_pairs,
     load_trace,
     load_trials,
+    policy_snapshot_path,
 )
 from hl.protocol import PolicyMetrics, SampleOutcome, TrialRecord
 
@@ -71,6 +79,7 @@ def _probe_episodic_and_trace_compactness(tmp: Path) -> MetaCheck:
     )
     buf_fail = io.StringIO()
     buf_trace = io.StringIO()
+    buf_trace_notrim = io.StringIO()
     cwd_orig = Path.cwd()
     try:
         ws = tmp / "ws_lander"
@@ -81,24 +90,30 @@ def _probe_episodic_and_trace_compactness(tmp: Path) -> MetaCheck:
             cli_main(["failures", "T0001", "--limit", "5"])
         with redirect_stdout(buf_trace):
             rc_trace = cli_main(["trace", "T0001", "lander-100", "--waypoints", "8"])
+        with redirect_stdout(buf_trace_notrim):
+            cli_main(["trace", "T0001", "lander-100", "--waypoints", "8", "--no-trim"])
     finally:
         os.chdir(cwd_orig)
 
     fail_out = buf_fail.getvalue()
     trace_out = buf_trace.getvalue()
+    trace_notrim_out = buf_trace_notrim.getvalue()
     ok = (
         rep.record.n_samples == 20
         and len(fail_out) < 3000
         and "<list len=" in fail_out
+        and "use --limit N" in fail_out
         and rc_trace == 0
-        and '"step": 139' in trace_out
+        and '"repeated_until_step": 139' in trace_out
+        and '"step": 139' not in trace_out
+        and '"step": 139' in trace_notrim_out
     )
     return MetaCheck(
         name="episodic_and_compact_traces",
         passed=ok,
         detail=(
             f"episodes={rep.record.n_samples}, hl_failures_chars={len(fail_out)} (cap <3000), "
-            f"hl_trace_rc={rc_trace}"
+            f"hl_trace_rc={rc_trace}, tail_trimmed={('"repeated_until_step": 139' in trace_out)}"
         ),
     )
 
@@ -144,16 +159,32 @@ def decide(obs, s=None):
         golden_passed=0, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=False,
         status="rejected_golden", dev_train_score=-91.0, dev_val_score=-145.0, overfit_gap=54.0,
     )
+    crash_sign_cross = TrialRecord(
+        trial_id="T0001", timestamp_utc="", git_commit="", kind="pivot", structure_tag="s",
+        hypothesis="", parent_id=None, dev_score=18.93, pass_rate=0.40, n_samples=30,
+        golden_passed=1, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=False,
+        status="rejected_golden", dev_train_score=45.49, dev_val_score=-34.19, overfit_gap=79.68,
+    )
+    stress_gap = TrialRecord(
+        trial_id="T0002", timestamp_utc="", git_commit="", kind="pivot", structure_tag="s",
+        hypothesis="", parent_id=None, dev_score=216.76, pass_rate=0.967, n_samples=30,
+        golden_passed=3, golden_total=3, p95_latency_ms=0.01, policy=pm, is_new_best=True,
+        status="kept", dev_train_score=227.19, dev_val_score=195.90, overfit_gap=31.29,
+        split_regime="stress",
+    )
     warn_benign = check_overfit_warning(benign_return)
     warn_neg = check_overfit_warning(neg_baseline)
+    warn_crash = check_overfit_warning(crash_sign_cross)
+    warn_stress = check_overfit_warning(stress_gap)
 
-    ok = warn_triage is not None and warn_benign is None and warn_neg is None
+    stress_ok = warn_stress is not None and "STRESS-SPLIT GAP" in warn_stress and "OVERFIT WARNING" not in warn_stress
+    ok = warn_triage is not None and warn_benign is None and warn_neg is None and warn_crash is None and stress_ok
     return MetaCheck(
         name="inner_overfit_detection",
         passed=ok,
         detail=(
-            f"triage_warn={warn_triage is not None}, benign_return_warn={warn_benign is not None}, "
-            f"neg_baseline_warn={warn_neg is not None}"
+            f"triage_warn={warn_triage is not None}, benign={warn_benign is not None}, "
+            f"neg={warn_neg is not None}, crash_cross={warn_crash is not None}, stress_ok={stress_ok}"
         ),
     )
 
@@ -359,6 +390,135 @@ def _probe_trace_order_and_diff_transparency(tmp: Path) -> MetaCheck:
     )
 
 
+def _probe_policy_snapshot_and_restore(tmp: Path) -> MetaCheck:
+    ledger = tmp / "restore_ledger"
+    p1 = tmp / "r_good.py"
+    p1.write_text(
+        """def decide(o, s=None):
+    t = (o['subject'] + ' ' + o['snippet']).lower()
+    if 'sign-in' in t or 'verification' in t: return 'Auth & Alerts', {}
+    if 'billing' in t or 'payment due' in t: return 'Bills', {}
+    return 'Receipts', {}
+""",
+        encoding="utf-8",
+    )
+    p2 = tmp / "r_bad.py"
+    p2.write_text("def decide(o, s=None): return 'Shipping', {}\n", encoding="utf-8")
+    golden = tmp / "empty.json"
+    golden.write_text("[]", encoding="utf-8")
+
+    r1 = run_dev_eval(
+        REPO_ROOT, kind="explore", hypothesis="good", policy_path=p1,
+        adapter_path=TASKS_DIR / "shifting_triage.py", golden_path=golden, ledger_dir=ledger,
+    )
+    r2 = run_dev_eval(
+        REPO_ROOT, kind="pivot", hypothesis="bad", policy_path=p2,
+        adapter_path=TASKS_DIR / "shifting_triage.py", golden_path=golden, ledger_dir=ledger,
+    )
+    snaps_exist = (
+        policy_snapshot_path(ledger, "T0001").exists()
+        and policy_snapshot_path(ledger, "T0002").exists()
+    )
+    target_pol = tmp / "restored.py"
+    restore_policy(REPO_ROOT, "best", policy_path=target_pol, ledger_dir=ledger)
+    best_ok = sha256_file(target_pol) == r1.record.policy.sha256
+
+    restore_policy(REPO_ROOT, "T0002", policy_path=target_pol, ledger_dir=ledger)
+    id_ok = sha256_file(target_pol) == r2.record.policy.sha256
+
+    policy_snapshot_path(ledger, "T0001").write_text("# corrupted\n", encoding="utf-8")
+    tamper_caught = False
+    try:
+        restore_policy(REPO_ROOT, "T0001", policy_path=target_pol, ledger_dir=ledger)
+    except ValueError:
+        tamper_caught = True
+
+    ok = snaps_exist and best_ok and id_ok and tamper_caught
+    return MetaCheck(
+        name="policy_snapshot_and_restore",
+        passed=ok,
+        detail=f"snaps={snaps_exist}, best_ok={best_ok}, id_ok={id_ok}, tamper_caught={tamper_caught}",
+    )
+
+
+def _probe_forced_freeze_provenance_and_diff_detail(tmp: Path) -> MetaCheck:
+    ledger = tmp / "prov_ledger"
+    adapter = tmp / "prov_adapter.py"
+    adapter.write_text(
+        """from hl.protocol import Sample
+
+def load_dev_samples():
+    return [Sample("s1", {"x": 1}, "ok"), Sample("s2", {"x": 2}, "ok")]
+
+def load_golden_samples(_path):
+    return [Sample("g1", {"x": 1}, "ok")]
+
+def score_sample(sample, pred):
+    ok = pred["label"] == sample.target
+    return ok, 1.0 if ok else 0.0, None if ok else "miss"
+""",
+        encoding="utf-8",
+    )
+    p_bad = tmp / "prov_bad.py"
+    p_bad.write_text(
+        "def decide(o, s=None):\n"
+        "    return {'label': 'bad', 'k1': 1, 'k2': 2, 'k3': 3, 'k4': 4, 'k5': 5, 'k6': 6, "
+        "'fuel_cost': 44.2, 'steps': 99}, {}\n",
+        encoding="utf-8",
+    )
+    p_good = tmp / "prov_good.py"
+    p_good.write_text(
+        "def decide(o, s=None):\n"
+        "    return {'label': 'ok', 'k1': 1, 'k2': 2, 'k3': 3, 'k4': 4, 'k5': 5, 'k6': 6, "
+        "'fuel_cost': 11.1, 'steps': 41}, {}\n",
+        encoding="utf-8",
+    )
+    golden = tmp / "empty.json"
+    golden.write_text("[]", encoding="utf-8")
+
+    run_dev_eval(
+        REPO_ROOT, kind="explore", hypothesis="bad gold", policy_path=p_bad,
+        adapter_path=adapter, golden_path=golden, ledger_dir=ledger,
+    )
+    run_dev_eval(
+        REPO_ROOT, kind="pivot", hypothesis="fixed", policy_path=p_good,
+        adapter_path=adapter, golden_path=golden, ledger_dir=ledger,
+    )
+    forced = freeze_policy(
+        REPO_ROOT,
+        "forced-t1",
+        policy_path=p_bad,
+        ledger_dir=ledger,
+        freeze_root=tmp / "prov_freeze",
+        allow_non_best=True,
+    )
+    mf = json.loads((forced / "manifest.json").read_text(encoding="utf-8"))
+    prov_ok = (
+        mf.get("matched_trial_id") == "T0001"
+        and mf.get("matches_best_dev_trial") is False
+        and mf.get("forced") is True
+    )
+
+    buf = io.StringIO()
+    cwd_orig = Path.cwd()
+    try:
+        ws = tmp / "ws_prov"
+        ws.mkdir()
+        (ws / "ledger").symlink_to(ledger)
+        os.chdir(ws)
+        with redirect_stdout(buf):
+            cli_main(["diff", "T0001", "T0002"])
+    finally:
+        os.chdir(cwd_orig)
+    diff_out = buf.getvalue()
+    diff_ok = "fuel_cost" in diff_out and "steps" in diff_out
+    return MetaCheck(
+        name="freeze_provenance_diff_detail",
+        passed=prov_ok and diff_ok,
+        detail=f"matched_trial_id={mf.get('matched_trial_id')}, forced={mf.get('forced')}, diff_has_fuel_steps={diff_ok}",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Meta-HL evaluator for hl-template itself")
     parser.add_argument("--out-json", type=Path, default=None)
@@ -375,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
             _probe_golden_and_freeze_integrity(tmp),
             _probe_mixed_contrastive_distance(),
             _probe_trace_order_and_diff_transparency(tmp),
+            _probe_policy_snapshot_and_restore(tmp),
+            _probe_forced_freeze_provenance_and_diff_detail(tmp),
         ]
 
     passed = sum(c.passed for c in checks)

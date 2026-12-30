@@ -78,11 +78,14 @@ uv run hl diff <best_a> <best_b>
 You can apply Heuristic Learning directly to **`hl-template` itself** (`hl/*.py`, `AGENTS.md`, `SKILL.md`) with zero third-party repos:
 
 ```bash
-# Score the template repo across 6 deterministic meta-probes (lunar_physics + shifting_triage)
+# Score the template repo across 10 deterministic meta-probes (lunar_physics + shifting_triage)
 uv run python meta/evaluate_template.py
 
-# Run controlled 2x2 / multi-variant ablations on any task
+# Run controlled 2x2 / multi-variant ablations (paths or recorded trial IDs)
 uv run hl ablate --base policy_base.py policy_a.py policy_b.py policy_ab.py
+
+# Restore policy/current.py byte-for-byte from a SHA-256-verified snapshot
+uv run hl restore best
 ```
 
 See [`meta/README.md`](meta/README.md) for the live A/B agent meta-tournament protocol comparing two branches of `hl-template` on identical tasks and trial budgets.
@@ -96,6 +99,6 @@ See [`meta/README.md`](meta/README.md) for the live A/B agent meta-tournament pr
 - `meta/` — Meta-HL self-evaluation harness (`evaluate_template.py`, `tasks/lunar_physics.py`, `tasks/shifting_triage.py`).
 - `task/` — swappable domain adapter & `golden.json` regressions.
 - `policy/` — runtime-only code policy (`current.py`).
-- `ledger/` — persistent memory (`trials.jsonl`, `summary.csv`, `failed_directions.md`, `meta_rules.md`).
+- `ledger/` — persistent memory (`trials.jsonl`, `summary.csv`, `failed_directions.md`, `meta_rules.md`; local `traces/` & `policies/` snapshots ignored by git).
 - `freeze/` — immutable SHA-256-stamped submissions.
 - `referee/` — sealed held-out evaluation (forbidden during search).

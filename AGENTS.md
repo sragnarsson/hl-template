@@ -17,9 +17,9 @@ uv sync                                                           # Install dev 
 uv run pytest                                                     # Framework unit & integration tests
 uv run ruff check .                                               # Lint check
 uv run python meta/evaluate_template.py                           # Meta-HL harness self-audit (14 probes)
-uv run hl eval --kind explore --hypothesis "Baseline"             # Exit 1 on golden/invariant fail (--allow-gate-fail); exit 2 on AST violation
+uv run hl eval --kind explore --hypothesis "Baseline"             # Exit 1 on golden/invariant fail (--allow-gate-fail); exit 2 on AST; --dry-run preflight
 uv run hl status                                                  # Best trial, pass rates, invariants, overfit gaps, 2-round guardrail
-uv run hl failures --split val --tag <tag> [--do]                 # Contrastive pairs, invariant traces, wire contrast & causal do-surgery
+uv run hl failures --split val --tag <tag>                        # Contrastive pairs, invariant counterexamples & collapsed-wire contrast
 uv run hl trace T0001 <sample_id> --waypoints 12                  # Inspect one sample's downsampled mid-episode trace
 uv run hl diff T0001 T0002                                        # Sample-level flips + golden/LOC/AST/byte deltas
 uv run hl ablate --base a.py b.py c.py                            # Controlled 2x2 / multi-variant ablation (paths or trial IDs)
@@ -29,7 +29,7 @@ uv run hl freeze v1                                               # AST + SHA-25
 
 ## Non-Negotiable HL Invariants
 1. **Sealed referee & AST firewall:** NEVER read, inspect, edit, or execute anything inside `referee/` during search. Policies pass a static pure-stdlib AST firewall (no `open`/`eval`/`exec`/`subprocess`/`os`/`referee` refs; extend safely via adapter `ALLOWED_IMPORTS`).
-2. **Pure runtime code:** `policy/current.py` must be deterministic, self-contained, and make zero LLM or neural-net calls. Optionally expose `diagnostics["wires"]` and `_do=None` for causal wire surgery (`hl failures --do`).
+2. **Pure runtime code:** `policy/current.py` must be deterministic, self-contained, and make zero LLM or neural-net calls. Optionally emit `diagnostics["wires"]` during exploration (strip before `--kind compress`) for collapsed-wire contrast in `hl failures`.
 3. **Formal gates (`hl/formal.py`):** Adapters may enforce `check_invariants(policy_mod)` (BFO IC-symmetry, BFS state-invariants, `TrackedInt` equivalence/op contracts) and EoP caps (`MAX_AST_NODES`, `MAX_POLICY_BYTES`, `MAX_P95_MS`). Violations mark the trial `rejected_invariant`.
 4. **One hypothesis per trial:** Record what you expect to change *before* running `uv run hl eval`. Log falsified ideas in `@ledger/failed_directions.md`.
 5. **2-round anti-tuning cap:** After 2 consecutive `--kind tune` rounds inside the same structure, pause, state the shared assumption in `@PLAN.md`, and run a falsifying probe or `--kind pivot`.

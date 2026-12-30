@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import csv
-import inspect
-import itertools
 import json
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
-from hl.protocol import Sample, SampleOutcome, TrialRecord
+from hl.protocol import SampleOutcome, TrialRecord
 
 SUMMARY_COLUMNS = [
     "trial_id",
@@ -448,8 +445,8 @@ def find_contrastive_pairs(
 
 
 def _flat_wires(diag: dict[str, Any]) -> dict[str, Any]:
-    """Extract flat scalar wires from diagnostics['wires'] (or top-level scalar diagnostics)."""
-    raw = diag.get("wires", diag) if isinstance(diag, dict) else {}
+    """Extract flat scalar wires strictly from diagnostics['wires'] (no top-level fallback)."""
+    raw = diag.get("wires") if isinstance(diag, dict) else None
     if not isinstance(raw, dict):
         return {}
     out: dict[str, Any] = {}
@@ -488,51 +485,3 @@ def summarize_wire_contrast(
     if not collapsed and not diverged:
         return None
     return {"collapsed": collapsed[:4], "diverged": diverged}
-
-
-def run_wire_do_surgery(
-    policy_mod: ModuleType,
-    adapter_mod: ModuleType,
-    fail_sample: Sample,
-    fail_diag: dict[str, Any],
-    pass_diag: dict[str, Any],
-) -> list[str]:
-    """Run causal do(wire=pass_val) interventions on single-step policies supporting `_do`."""
-    if hasattr(adapter_mod, "run_sample"):
-        return ["skipped (episodic run_sample adapter)"]
-    decide_fn = getattr(policy_mod, "decide", None)
-    if decide_fn is None:
-        return ["skipped (no decide function)"]
-    sig = inspect.signature(decide_fn)
-    supports_do = "_do" in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    if not supports_do:
-        return ["skipped (decide does not accept _do={...})"]
-
-    fw = _flat_wires(fail_diag)
-    pw = _flat_wires(pass_diag)
-    diffs = [(k, pw[k]) for k in pw if k in fw and not _wire_equal(fw[k], pw[k])]
-    if not diffs:
-        return ["no differing scalar wires between FAIL and NEAR"]
-
-    flips: list[str] = []
-    for k, pass_val in diffs:
-        res = decide_fn(dict(fail_sample.obs), {}, _do={k: pass_val})
-        pred = res[0] if isinstance(res, tuple) and len(res) == 2 else res
-        passed, _score, _tag = adapter_mod.score_sample(fail_sample, pred)
-        if passed:
-            flips.append(f"do({k}={pass_val!r}) -> pred={pred!r} (PASS)")
-    if flips:
-        return flips[:3]
-
-    # Fallback: minimal 2-wire interventions (capped at 15 pairs)
-    for (k1, v1), (k2, v2) in itertools.islice(itertools.combinations(diffs, 2), 15):
-        res = decide_fn(dict(fail_sample.obs), {}, _do={k1: v1, k2: v2})
-        pred = res[0] if isinstance(res, tuple) and len(res) == 2 else res
-        passed, _score, _tag = adapter_mod.score_sample(fail_sample, pred)
-        if passed:
-            flips.append(f"do({k1}={v1!r}, {k2}={v2!r}) -> pred={pred!r} (PASS)")
-            if len(flips) >= 3:
-                break
-    return flips or ["no 1- or 2-wire intervention flipped FAIL -> PASS"]

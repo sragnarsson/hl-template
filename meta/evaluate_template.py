@@ -747,7 +747,7 @@ def _probe_state_and_bitvec_formal_oracles(tmp: Path) -> MetaCheck:
     )
 
 
-def _probe_wire_contrast_and_do_surgery(tmp: Path) -> MetaCheck:
+def _probe_wire_contrast_isolation(tmp: Path) -> MetaCheck:
     ws = tmp / "ws_wire"
     (ws / "task").mkdir(parents=True)
     (ws / "policy").mkdir()
@@ -767,35 +767,44 @@ def score_sample(s, p):
         encoding="utf-8",
     )
     (ws / "policy" / "current.py").write_text(
-        """def decide(obs, state=None, _do=None):
-    do = _do or {}
-    bucket = do.get("bucket", "same")
-    gate = do.get("gate", 1 if obs["y"] > 0 else 0)
+        """def decide(obs, state=None):
+    gate = 1 if obs["y"] > 0 else 0
     pred = "escalate" if (obs["x"] == 1 and gate == 0) else "fast"
-    return pred, {"wires": {"bucket": bucket, "gate": gate}}
+    return pred, {"wires": {"bucket": "same", "gate": gate}}
 """,
         encoding="utf-8",
     )
-    buf = io.StringIO()
+    buf_with = io.StringIO()
+    buf_without = io.StringIO()
     cwd_orig = Path.cwd()
     try:
         os.chdir(ws)
         with redirect_stdout(io.StringIO()):
-            cli_main(["eval", "--kind", "explore", "--hypothesis", "wire test"])
-        with redirect_stdout(buf):
-            rc = cli_main(["failures", "T0001", "--do"])
+            cli_main(["eval", "--kind", "explore", "--hypothesis", "explicit wires"])
+        with redirect_stdout(buf_with):
+            rc1 = cli_main(["failures", "T0001"])
+        # Without diagnostics["wires"], top-level adapter fields (target/ops) must NOT appear as wires
+        (ws / "policy" / "current.py").write_text(
+            """def decide(obs, state=None):
+    pred = "escalate" if (obs["x"] == 1 and obs["y"] == 0) else "fast"
+    return pred, {"ops": 24, "target": 5}
+""",
+            encoding="utf-8",
+        )
+        with redirect_stdout(io.StringIO()):
+            cli_main(["eval", "--kind", "compress", "--hypothesis", "no wires"])
+        with redirect_stdout(buf_without):
+            rc2 = cli_main(["failures", "T0002"])
     finally:
         os.chdir(cwd_orig)
-    out = buf.getvalue()
-    ok = (
-        rc == 0
-        and "collapsed=['bucket']" in out
-        and "do(gate=0) -> pred='escalate' (PASS)" in out
-    )
+    out_with = buf_with.getvalue()
+    out_without = buf_without.getvalue()
+    explicit_ok = rc1 == 0 and "collapsed=['bucket']" in out_with and "gate" in out_with
+    isolated_ok = rc2 == 0 and "wires:" not in out_without
     return MetaCheck(
-        name="wire_contrast_and_do_surgery",
-        passed=ok,
-        detail=f"rc={rc}, collapsed_found={'collapsed=[\'bucket\']' in out}, do_flip={'do(gate=0)' in out}",
+        name="wire_contrast_isolation",
+        passed=explicit_ok and isolated_ok,
+        detail=f"explicit_ok={explicit_ok}, no_top_level_leak={isolated_ok}",
     )
 
 
@@ -820,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
             _probe_ast_security_firewall(),
             _probe_bfo_symmetry_and_eop_caps(tmp),
             _probe_state_and_bitvec_formal_oracles(tmp),
-            _probe_wire_contrast_and_do_surgery(tmp),
+            _probe_wire_contrast_isolation(tmp),
         ]
 
     passed = sum(c.passed for c in checks)

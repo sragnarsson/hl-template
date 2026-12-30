@@ -443,7 +443,7 @@ def run_dev_eval(
         status = "rejected_invariant"
         is_new_best = False
     elif prev_best is None:
-        status = "baseline"
+        status = "baseline" if not existing else "kept"
         is_new_best = True
     else:
         status = "kept"

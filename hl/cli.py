@@ -13,7 +13,6 @@ from hl.harness import (
     PolicySecurityError,
     freeze_policy,
     load_module_from_path,
-    load_verified_policy,
     restore_policy,
     run_ablation,
     run_dev_eval,
@@ -31,7 +30,6 @@ from hl.ledger import (
     load_trace,
     load_trials,
     policy_snapshot_path,
-    run_wire_do_surgery,
     summarize_wire_contrast,
 )
 
@@ -83,9 +81,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
             f"  inner split: train={r.dev_train_score:.4f} | val={r.dev_val_score:.4f} "
             f"| gap={r.overfit_gap:+.4f}"
         )
+    tie_note = ""
+    if not args.dry_run and r.status == "kept" and not r.is_new_best:
+        best = best_valid_trial(load_trials(root / "ledger"))
+        if best is not None and round(r.dev_score, 9) == round(best.dev_score, 9):
+            tie_note = f" | tie-break: {best.trial_id} has <= AST/bytes"
     print(
         f"  policy: {r.policy.bytes} B, {r.policy.loc} LOC, {r.policy.ast_nodes} AST nodes "
-        f"| p95={r.p95_latency_ms:.3f} ms"
+        f"| p95={r.p95_latency_ms:.3f} ms{tie_note}"
     )
     if report.golden_failures:
         print("  GOLDEN REGRESSIONS:")
@@ -95,10 +98,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if report.invariant_failures:
         print("  INVARIANT / CONTRACT VIOLATIONS:")
         for fail in report.invariant_failures[:5]:
-            pred = compact_value(fail.prediction, max_dict=6)
+            obs_s = compact_value(fail.obs_summary, max_dict=16, max_str=140)
+            pred = compact_value(fail.prediction, max_dict=16, max_str=140)
             print(
                 f"    - {fail.sample_id} [{fail.failure_tag}]: "
-                f"obs={compact_value(fail.obs_summary)} pred={pred!r} target={fail.target!r}"
+                f"obs={obs_s} pred={pred!r} target={fail.target!r}"
             )
 
     overfit_msg = check_overfit_warning(r)
@@ -148,8 +152,13 @@ def cmd_status(_args: argparse.Namespace) -> int:
             if t.invariants_total is not None
             else ""
         )
+        rej_tag = (
+            " [REJ_GOLD]"
+            if t.status == "rejected_golden"
+            else (" [REJ_INV]" if t.status == "rejected_invariant" else "")
+        )
         print(
-            f"  {mark} {t.trial_id} [{t.kind:8s}|{t.structure_tag}] "
+            f"  {mark} {t.trial_id} [{t.kind:8s}|{t.structure_tag}]{rej_tag} "
             f"score={t.dev_score:.4f} pass={t.pass_rate:.1%}{gap_str} "
             f"golden={t.golden_passed}/{t.golden_total}{inv_str} "
             f"{t.policy.bytes}B/{t.policy.loc}L/{t.policy.ast_nodes}A — {t.hypothesis}"
@@ -224,9 +233,11 @@ def cmd_failures(args: argparse.Namespace) -> int:
     if inv_failures:
         print(f"Formal invariant violations ({len(inv_failures)}):")
         for inv in inv_failures[:3]:
+            obs_s = compact_value(inv.obs_summary, max_dict=16, max_str=140)
+            pred_s = compact_value(inv.prediction, max_dict=16, max_str=140)
+            diag_s = compact_value(inv.diagnostics, max_dict=16, max_str=140, max_list=8)
             print(
-                f"  ! {inv.sample_id} [{inv.failure_tag}] obs={compact_value(inv.obs_summary)} "
-                f"pred={compact_value(inv.prediction, max_dict=6)} diag={compact_value(inv.diagnostics)}"
+                f"  ! {inv.sample_id} [{inv.failure_tag}] obs={obs_s} pred={pred_s} diag={diag_s}"
             )
 
     outcomes = load_trace(ledger_dir, trial_id)
@@ -264,25 +275,6 @@ def cmd_failures(args: argparse.Namespace) -> int:
         print("  Zero matching failures!")
         return 0
 
-    do_ctx: tuple[Any, Any, dict[str, Any]] | None = None
-    do_note: str | None = None
-    if args.do:
-        adapter_path = root / "task" / "adapter.py"
-        snap_path = policy_snapshot_path(ledger_dir, trial_id)
-        if not adapter_path.exists() or not snap_path.exists():
-            do_note = "skipped (missing task/adapter.py or policy snapshot)"
-        else:
-            try:
-                adapter_mod = load_module_from_path("hl_do_adapter", adapter_path)
-                extra_imports = getattr(adapter_mod, "ALLOWED_IMPORTS", ())
-                policy_mod = load_verified_policy(
-                    "hl_do_policy", snap_path, extra_allowed_imports=extra_imports
-                )
-                sample_map = {s.sample_id: s for s in adapter_mod.load_dev_samples()}
-                do_ctx = (policy_mod, adapter_mod, sample_map)
-            except PolicySecurityError as exc:
-                do_note = f"blocked ({exc})"
-
     seen_near: set[str] = set()
     for item in pairs:
         f = item["failure"]
@@ -309,17 +301,6 @@ def cmd_failures(args: argparse.Namespace) -> int:
                     print(
                         f"       wires: collapsed={wc['collapsed']} diverged={wc['diverged']}"
                     )
-            if args.do:
-                if do_note is not None:
-                    print(f"       do-surgery: {do_note}")
-                elif do_ctx is not None:
-                    pol_mod, ad_mod, s_map = do_ctx
-                    fs = s_map.get(f.sample_id)
-                    if fs is None:
-                        print("       do-surgery: skipped (sample_id not in dev split)")
-                    else:
-                        results = run_wire_do_surgery(pol_mod, ad_mod, fs, f.diagnostics, p.diagnostics)
-                        print(f"       do-surgery: {'; '.join(results)}")
     return 0
 
 
@@ -499,11 +480,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_fail.add_argument("--limit", type=int, default=5)
     p_fail.add_argument("--split", default=None, help="Filter failures by split (e.g. train, val)")
     p_fail.add_argument("--tag", default=None, help="Filter failures by failure_tag")
-    p_fail.add_argument(
-        "--do",
-        action="store_true",
-        help="Run causal wire do-surgery on FAIL vs NEAR pairs when policy supports _do",
-    )
     p_fail.set_defaults(func=cmd_failures)
 
     p_trace = sub.add_parser(

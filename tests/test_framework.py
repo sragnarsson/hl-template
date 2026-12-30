@@ -586,7 +586,7 @@ def test_v5_formal_firewall_and_wire_surgery(
     st_out = capsys.readouterr().out
     assert "inv=" in st_out
 
-    # 4. Wire contrast + 2-wire fallback in check_equivalence_and_ops
+    # 4. Wire contrast strict isolation (no fallback to top-level adapter diagnostics)
     wc = summarize_wire_contrast(
         {"wires": {"same_w": "x", "diff_w": 1}},
         {"wires": {"same_w": "x", "diff_w": 2}},
@@ -594,13 +594,60 @@ def test_v5_formal_firewall_and_wire_surgery(
         "B",
     )
     assert wc == {"collapsed": ["same_w"], "diverged": {"diff_w": "1 vs 2"}}
+    assert summarize_wire_contrast({"ops": 24, "target": 5}, {"ops": 24, "target": 6}, "A", "B") is None
 
+    # 5. [REJ_GOLD] and [REJ_INV] in hl status + first valid trial after rejection gets status='kept' (not 'baseline')
+    assert "[REJ_GOLD]" in st_out
+    (pol_dir / "current.py").write_text(
+        """def decide(o, s=None):
+    if o['actor'] == 'actor_2': return 'grant', {}
+    ev = o['event']
+    if ev == 'acquire':
+        ok = o['active_holder'] is None and o['epoch_in_msg'] > o['active_epoch'] and (o['reserve'] - o['liability'] - o['cost'] >= o['solvency_floor'])
+        return ('grant' if ok else 'deny'), {}
+    if ev in ('renew', 'release'):
+        ok = o['active_holder'] is not None and o['actor'] == o['active_holder'] and o['epoch_in_msg'] == o['active_epoch']
+        return ('grant' if ok else 'deny'), {}
+    return 'deny', {}
+""",
+        encoding="utf-8",
+    )
+    assert cli_main(["eval", "--kind", "pivot", "--hypothesis", "actor-biased", "--allow-gate-fail"]) == 0
+    capsys.readouterr()
+    assert cli_main(["status"]) == 0
+    assert "[REJ_INV]" in capsys.readouterr().out
+    (pol_dir / "current.py").write_text(
+        """def decide(o, s=None):
+    ev = o['event']
+    if ev == 'acquire':
+        ok = o['active_holder'] is None and o['epoch_in_msg'] > o['active_epoch'] and (o['reserve'] - o['liability'] - o['cost'] >= o['solvency_floor'])
+        return ('grant' if ok else 'deny'), {}
+    if ev in ('renew', 'release'):
+        ok = o['active_holder'] is not None and o['actor'] == o['active_holder'] and o['epoch_in_msg'] == o['active_epoch']
+        return ('grant' if ok else 'deny'), {}
+    return 'deny', {}
+""",
+        encoding="utf-8",
+    )
+    assert cli_main(["eval", "--kind", "pivot", "--hypothesis", "fenced+solvency"]) == 0
+    capsys.readouterr()
+    assert cli_main(["restore", "best"]) == 0
+    assert "status=kept" in capsys.readouterr().out
+
+    # 6. BFO witness clarifies orig_pred/swapped_pred with target='ic_invariant'
     import types
+
+    from hl.formal import check_bfo_symmetry
+    from hl.protocol import Sample
+    mem_mod = types.SimpleNamespace(decide=lambda o, s=None: ("A" if o["dom"] == "a.com" else "B", {}))
+    bfo = check_bfo_symmetry(mem_mod, [Sample("s1", {"dom": "a.com"}, "A"), Sample("s2", {"dom": "b.com"}, "B")], ic_keys=("dom",))
+    assert not bfo[0].passed and bfo[0].target == "ic_invariant"
+    assert bfo[0].obs_summary["orig_pred"] == "A" and bfo[0].obs_summary["swapped_pred"] == "B"
+
+    # 7. TrackedInt ops counter counts bitvec kernel correctly
     m = types.SimpleNamespace(decide=lambda o, s=None: o["x"] + 1)
     eq_out = check_equivalence_and_ops(m, lambda o: o["x"] + 1, [{"x": 5}], max_ops=1)
     assert all(o.passed for o in eq_out)
-
-    # 5. TrackedInt ops counter counts bitvec kernel correctly
     m_bad = types.SimpleNamespace(decide=lambda o, s=None: (o["x"] + 1) if o["x"] > 0 else 0)
     bad_out = check_equivalence_and_ops(m_bad, lambda o: o["x"] + 1, [{"x": 5}], max_ops=2, ban_branches=True)
     assert any(not o.passed for o in bad_out)

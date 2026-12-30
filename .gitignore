@@ -11,6 +11,7 @@ build/
 # Local scratch, heavy traces, & policy snapshots (keep ledger/trials.jsonl, summary.csv, failed_directions.md, meta_rules.md tracked)
 ledger/traces/
 ledger/policies/
+ledger/invariants/
 runs/
 .DS_Store
 .env

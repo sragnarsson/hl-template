@@ -519,6 +519,286 @@ def score_sample(sample, pred):
     )
 
 
+def _probe_ast_security_firewall() -> MetaCheck:
+    from hl.harness import PolicySecurityError, verify_policy_ast
+
+    bad_samples = [
+        "import subprocess\ndef decide(o, s=None): return 0, {}\n",
+        "import referee\ndef decide(o, s=None): return 0, {}\n",
+        "def decide(o, s=None): return open('referee/evaluate_heldout.py').read(), {}\n",
+        "def decide(o, s=None): return eval('1'), {}\n",
+        "def decide(o, s=None): return ().__class__.__bases__, {}\n",
+    ]
+    blocked = 0
+    for src in bad_samples:
+        try:
+            verify_policy_ast(src)
+        except PolicySecurityError:
+            blocked += 1
+
+    good_ok = True
+    try:
+        verify_policy_ast("import math\nimport itertools\ndef decide(o, s=None): return math.pi, {}\n")
+        verify_policy_ast("import json\ndef decide(o, s=None): return json.dumps(o), {}\n", extra_allowed_imports=("json",))
+    except PolicySecurityError:
+        good_ok = False
+
+    forbidden_override_blocked = False
+    try:
+        verify_policy_ast("import os\ndef decide(o, s=None): return 0, {}\n", extra_allowed_imports=("os",))
+    except PolicySecurityError:
+        forbidden_override_blocked = True
+
+    ok = blocked == len(bad_samples) and good_ok and forbidden_override_blocked
+    return MetaCheck(
+        name="ast_security_firewall",
+        passed=ok,
+        detail=f"blocked={blocked}/{len(bad_samples)}, good_ok={good_ok}, override_blocked={forbidden_override_blocked}",
+    )
+
+
+def _probe_bfo_symmetry_and_eop_caps(tmp: Path) -> MetaCheck:
+    ledger = tmp / "bfo_ledger"
+    mem_pol = tmp / "mem_bfo.py"
+    mem_pol.write_text(
+        """MEM = {
+    'parcelco.com': 'Shipping', 'shopfast.com': 'Receipts', 'grocerly.com': 'Receipts',
+    'bankone.com': 'Auth & Alerts', 'utilgrid.com': 'Bills', 'dailybrief.io': 'Newsletters',
+    'techdigest.io': 'Newsletters', 'cloudid.com': 'AI & Dev', 'modelhub.ai': 'AI & Dev',
+}
+def decide(obs, s=None):
+    return MEM.get(obs['root_domain'], 'Receipts'), {}
+""",
+        encoding="utf-8",
+    )
+    intent_pol = tmp / "intent_bfo.py"
+    intent_pol.write_text(
+        """def decide(o, s=None):
+    t = (o['subject'] + ' ' + o['snippet']).lower()
+    if 'sign-in' in t or 'verification' in t: return 'Auth & Alerts', {}
+    if 'billing' in t or 'payment due' in t: return 'Bills', {}
+    if 'shipped' in t: return 'Shipping', {}
+    if 'developer' in t or 'sdk' in t: return 'AI & Dev', {}
+    if o.get('has_list_unsub'): return 'Newsletters', {}
+    return 'Receipts', {}
+""",
+        encoding="utf-8",
+    )
+    cap_adapter = tmp / "cap_adapter.py"
+    cap_adapter.write_text(
+        """from hl.protocol import Sample
+MAX_AST_NODES = 20
+def load_dev_samples(): return [Sample("s1", {"x": 1}, 1)]
+def load_golden_samples(_p): return []
+def score_sample(s, p): return (p == s.target), float(p == s.target), None
+""",
+        encoding="utf-8",
+    )
+    big_pol = tmp / "big_pol.py"
+    big_pol.write_text(
+        "def decide(o, s=None):\n    x = o['x']\n" + "".join("    x = x + 0\n" for _ in range(10)) + "    return x, {}\n",
+        encoding="utf-8",
+    )
+    golden = tmp / "empty.json"
+    golden.write_text("[]", encoding="utf-8")
+
+    r_mem = run_dev_eval(
+        REPO_ROOT, kind="explore", hypothesis="memorizer", policy_path=mem_pol,
+        adapter_path=TASKS_DIR / "shifting_triage.py", golden_path=golden, ledger_dir=ledger,
+    )
+    r_int = run_dev_eval(
+        REPO_ROOT, kind="pivot", hypothesis="intent", policy_path=intent_pol,
+        adapter_path=TASKS_DIR / "shifting_triage.py", golden_path=golden, ledger_dir=ledger,
+    )
+    r_cap = run_dev_eval(
+        REPO_ROOT, kind="explore", hypothesis="ast cap", policy_path=big_pol,
+        adapter_path=cap_adapter, golden_path=golden, ledger_dir=tmp / "cap_ledger",
+    )
+    mem_rej = (
+        r_mem.record.status == "rejected_invariant"
+        and any(f.failure_tag == "bfo_ic_leakage" for f in r_mem.invariant_failures)
+    )
+    int_ok = r_int.record.status != "rejected_invariant" and r_int.record.invariants_passed == 1
+    cap_rej = (
+        r_cap.record.status == "rejected_invariant"
+        and any(f.failure_tag == "eop_ast_cap" for f in r_cap.invariant_failures)
+    )
+    return MetaCheck(
+        name="bfo_symmetry_and_eop_caps",
+        passed=mem_rej and int_ok and cap_rej,
+        detail=f"mem_rejected={mem_rej}, intent_ok={int_ok}, ast_cap_rejected={cap_rej}",
+    )
+
+
+def _probe_state_and_bitvec_formal_oracles(tmp: Path) -> MetaCheck:
+    golden = tmp / "empty.json"
+    golden.write_text("[]", encoding="utf-8")
+
+    # 1. protocol_lease: buggy stale-release caught vs fenced valid controller passed
+    lease_bad = tmp / "lease_bad.py"
+    lease_bad.write_text(
+        """def decide(o, s=None):
+    ev = o['event']
+    if ev == 'acquire':
+        ok = o['active_holder'] is None and o['epoch_in_msg'] > o['active_epoch'] and (o['reserve'] - o['liability'] - o['cost'] >= o['solvency_floor'])
+        return ('grant' if ok else 'deny'), {}
+    if ev in ('renew', 'release'):
+        return ('grant' if o['actor'] == o['active_holder'] else 'deny'), {}
+    return 'deny', {}
+""",
+        encoding="utf-8",
+    )
+    lease_good = tmp / "lease_good.py"
+    lease_good.write_text(
+        """def decide(o, s=None):
+    ev = o['event']
+    if ev == 'acquire':
+        ok = o['active_holder'] is None and o['epoch_in_msg'] > o['active_epoch'] and (o['reserve'] - o['liability'] - o['cost'] >= o['solvency_floor'])
+        return ('grant' if ok else 'deny'), {}
+    if ev in ('renew', 'release'):
+        ok = o['active_holder'] is not None and o['actor'] == o['active_holder'] and o['epoch_in_msg'] == o['active_epoch']
+        return ('grant' if ok else 'deny'), {}
+    return 'deny', {}
+""",
+        encoding="utf-8",
+    )
+    rl_bad = run_dev_eval(
+        REPO_ROOT, kind="explore", hypothesis="no fencing token check", policy_path=lease_bad,
+        adapter_path=TASKS_DIR / "protocol_lease.py", golden_path=golden, ledger_dir=tmp / "lease_l",
+    )
+    rl_good = run_dev_eval(
+        REPO_ROOT, kind="pivot", hypothesis="fenced lease", policy_path=lease_good,
+        adapter_path=TASKS_DIR / "protocol_lease.py", golden_path=golden, ledger_dir=tmp / "lease_l",
+    )
+    lease_bad_caught = (
+        rl_bad.record.status in ("rejected_golden", "rejected_invariant")
+        and any(f.failure_tag == "invariant:mutual_exclusion" and len(f.diagnostics.get("counterexample_trace", [])) >= 2 for f in rl_bad.invariant_failures)
+    )
+    lease_good_ok = rl_good.record.status != "rejected_invariant" and rl_good.record.dev_score == 100.0
+
+    # 2. bitvec_superopt: >> 8 bug & branchy code caught vs exact branchless kernel passed
+    bv_bug = tmp / "bv_bug.py"
+    bv_bug.write_text(
+        """def decide(o, s=None):
+    d0 = o['a0'] - o['b0']; s0 = d0 >> 31; a0 = (d0 ^ s0) - s0; m0 = s0 & 1
+    d1 = o['a1'] - o['b1']; s1 = d1 >> 31; a1 = (d1 ^ s1) - s1; m1 = (s1 & 1) << 1
+    d2 = o['a2'] - o['b2']; s2 = d2 >> 31; a2 = (d2 ^ s2) - s2; m2 = (s2 & 1) << 2
+    d3 = o['a3'] - o['b3']; s3 = d3 >> 31; a3 = (d3 ^ s3) - s3; m3 = (s3 & 1) << 3
+    tot = a0 + a1 + a2 + a3
+    dc = tot - o['clamp']
+    cs = dc >> 8
+    cl = o['clamp'] + (dc & cs)
+    return (cl << 4) | (m0 | m1 | m2 | m3), {}
+""",
+        encoding="utf-8",
+    )
+    bv_branch = tmp / "bv_branch.py"
+    bv_branch.write_text(
+        """def decide(o, s=None):
+    sad = sum(abs(o[f'a{i}'] - o[f'b{i}']) for i in range(4))
+    mask = sum((1 << i) for i in range(4) if o[f'a{i}'] < o[f'b{i}'])
+    return (min(o['clamp'], sad) << 4) | mask, {}
+""",
+        encoding="utf-8",
+    )
+    bv_good = tmp / "bv_good.py"
+    bv_good.write_text(
+        """def decide(o, s=None):
+    d0 = o['a0'] - o['b0']; s0 = d0 >> 31; a0 = (d0 + s0) ^ s0; m0 = s0 & 1
+    d1 = o['a1'] - o['b1']; s1 = d1 >> 31; a1 = (d1 + s1) ^ s1; m1 = (s1 & 1) << 1
+    d2 = o['a2'] - o['b2']; s2 = d2 >> 31; a2 = (d2 + s2) ^ s2; m2 = (s2 & 1) << 2
+    d3 = o['a3'] - o['b3']; s3 = d3 >> 31; a3 = (d3 + s3) ^ s3; m3 = (s3 & 1) << 3
+    tot = a0 + a1 + a2 + a3
+    dc = tot - o['clamp']
+    cs = dc >> 11
+    cl = o['clamp'] + (dc & cs)
+    return (cl << 4) | m0 | m1 | m2 | m3, {}
+""",
+        encoding="utf-8",
+    )
+    rb_bug = run_dev_eval(
+        REPO_ROOT, kind="explore", hypothesis="shift 8 bug", policy_path=bv_bug,
+        adapter_path=TASKS_DIR / "bitvec_superopt.py", golden_path=golden, ledger_dir=tmp / "bv_l",
+    )
+    rb_br = run_dev_eval(
+        REPO_ROOT, kind="pivot", hypothesis="branchy ref", policy_path=bv_branch,
+        adapter_path=TASKS_DIR / "bitvec_superopt.py", golden_path=golden, ledger_dir=tmp / "bv_l",
+    )
+    rb_good = run_dev_eval(
+        REPO_ROOT, kind="pivot", hypothesis="exact branchless", policy_path=bv_good,
+        adapter_path=TASKS_DIR / "bitvec_superopt.py", golden_path=golden, ledger_dir=tmp / "bv_l",
+    )
+    bv_bug_caught = rb_bug.record.status in ("rejected_golden", "rejected_invariant") and any(
+        f.failure_tag == "equiv_mismatch" for f in rb_bug.invariant_failures
+    )
+    bv_br_caught = rb_br.record.status in ("rejected_golden", "rejected_invariant") and any(
+        f.failure_tag == "eop_contract_violation" for f in rb_br.invariant_failures
+    )
+    bv_good_ok = rb_good.record.status != "rejected_invariant" and rb_good.record.pass_rate == 1.0
+
+    ok = lease_bad_caught and lease_good_ok and bv_bug_caught and bv_br_caught and bv_good_ok
+    return MetaCheck(
+        name="state_and_bitvec_formal_oracles",
+        passed=ok,
+        detail=(
+            f"lease_bad_caught={lease_bad_caught}, lease_good_ok={lease_good_ok}, "
+            f"bv_bug_caught={bv_bug_caught}, bv_branch_caught={bv_br_caught}, bv_good_ok={bv_good_ok}"
+        ),
+    )
+
+
+def _probe_wire_contrast_and_do_surgery(tmp: Path) -> MetaCheck:
+    ws = tmp / "ws_wire"
+    (ws / "task").mkdir(parents=True)
+    (ws / "policy").mkdir()
+    (ws / "task" / "golden.json").write_text("[]", encoding="utf-8")
+    (ws / "task" / "adapter.py").write_text(
+        """from hl.protocol import Sample
+def load_dev_samples():
+    return [
+        Sample("s-fail", {"x": 1, "y": 2}, "escalate"),
+        Sample("s-pass", {"x": 0, "y": 0}, "fast"),
+    ]
+def load_golden_samples(_p): return []
+def score_sample(s, p):
+    ok = p == s.target
+    return ok, float(ok), None if ok else "wrong"
+""",
+        encoding="utf-8",
+    )
+    (ws / "policy" / "current.py").write_text(
+        """def decide(obs, state=None, _do=None):
+    do = _do or {}
+    bucket = do.get("bucket", "same")
+    gate = do.get("gate", 1 if obs["y"] > 0 else 0)
+    pred = "escalate" if (obs["x"] == 1 and gate == 0) else "fast"
+    return pred, {"wires": {"bucket": bucket, "gate": gate}}
+""",
+        encoding="utf-8",
+    )
+    buf = io.StringIO()
+    cwd_orig = Path.cwd()
+    try:
+        os.chdir(ws)
+        with redirect_stdout(io.StringIO()):
+            cli_main(["eval", "--kind", "explore", "--hypothesis", "wire test"])
+        with redirect_stdout(buf):
+            rc = cli_main(["failures", "T0001", "--do"])
+    finally:
+        os.chdir(cwd_orig)
+    out = buf.getvalue()
+    ok = (
+        rc == 0
+        and "collapsed=['bucket']" in out
+        and "do(gate=0) -> pred='escalate' (PASS)" in out
+    )
+    return MetaCheck(
+        name="wire_contrast_and_do_surgery",
+        passed=ok,
+        detail=f"rc={rc}, collapsed_found={'collapsed=[\'bucket\']' in out}, do_flip={'do(gate=0)' in out}",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Meta-HL evaluator for hl-template itself")
     parser.add_argument("--out-json", type=Path, default=None)
@@ -537,6 +817,10 @@ def main(argv: list[str] | None = None) -> int:
             _probe_trace_order_and_diff_transparency(tmp),
             _probe_policy_snapshot_and_restore(tmp),
             _probe_forced_freeze_provenance_and_diff_detail(tmp),
+            _probe_ast_security_firewall(),
+            _probe_bfo_symmetry_and_eop_caps(tmp),
+            _probe_state_and_bitvec_formal_oracles(tmp),
+            _probe_wire_contrast_and_do_surgery(tmp),
         ]
 
     passed = sum(c.passed for c in checks)

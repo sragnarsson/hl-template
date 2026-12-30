@@ -511,3 +511,97 @@ def score_sample(sample, pred):
     policy_snapshot_path(tmp_path / "ledger", "T0001").write_text("# tampered\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Snapshot SHA-256 mismatch"):
         restore_policy(tmp_path, "T0001")
+
+
+def test_v5_formal_firewall_and_wire_surgery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hl.cli import main as cli_main
+    from hl.formal import TrackedInt, check_equivalence_and_ops
+    from hl.harness import PolicySecurityError, verify_policy_ast
+    from hl.ledger import load_invariants, summarize_wire_contrast
+
+    # 1. AST firewall rejects escapes, forbidden imports (even if allowlisted), and referee strings
+    for bad in (
+        "import os\n",
+        "from pathlib import Path\n",
+        "from . import foo\n",
+        "x = eval('1')\n",
+        "x = ().__class__.__mro__\n",
+        "x = 'referee/evaluate_heldout.py'\n",
+    ):
+        with pytest.raises(PolicySecurityError):
+            verify_policy_ast(bad, extra_allowed_imports=("os", "pathlib"))
+    verify_policy_ast("import math\nimport json\n", extra_allowed_imports=("json",))
+
+    # 2. TrackedInt preserves wrapping across chained binary and reverse operators
+    counter = [0]
+    a = TrackedInt(10, counter, ban_comparisons=True)
+    b = TrackedInt(25, counter, ban_comparisons=True)
+    r = ((1 + a) - b) ^ 3
+    assert isinstance(r, TrackedInt)
+    assert counter[0] == 3
+    with pytest.raises(ValueError, match="Forbidden comparison"):
+        _ = a < b
+
+    # 3. CLI exits 2 on AST violation and 1 on rejected_invariant (--allow-gate-fail overrides)
+    pol_dir = tmp_path / "policy"
+    task_dir = tmp_path / "task"
+    pol_dir.mkdir()
+    task_dir.mkdir()
+    (task_dir / "golden.json").write_text("[]", encoding="utf-8")
+    (task_dir / "adapter.py").write_bytes((REPO_ROOT / "meta" / "tasks" / "protocol_lease.py").read_bytes())
+
+    monkeypatch.chdir(tmp_path)
+    (pol_dir / "current.py").write_text("import subprocess\ndef decide(o, s=None): return 'deny', {}\n", encoding="utf-8")
+    assert cli_main(["eval", "--kind", "explore", "--hypothesis", "evil"]) == 2
+    assert "SECURITY/PURITY BLOCKED" in capsys.readouterr().err
+
+    # Unfenced lease policy fails BFS invariant with shortest counterexample trace
+    (pol_dir / "current.py").write_text(
+        """def decide(o, s=None):
+    ev = o['event']
+    if ev == 'acquire':
+        ok = o['active_holder'] is None and o['epoch_in_msg'] > o['active_epoch'] and (o['reserve'] - o['liability'] - o['cost'] >= o['solvency_floor'])
+        return ('grant' if ok else 'deny'), {}
+    if ev in ('renew', 'release'):
+        return ('grant' if o['actor'] == o['active_holder'] else 'deny'), {}
+    return 'deny', {}
+""",
+        encoding="utf-8",
+    )
+    assert cli_main(["eval", "--kind", "explore", "--hypothesis", "unfenced"]) == 1
+    eval_out = capsys.readouterr().out
+    assert "REJECTED_INVARIANT" in eval_out or "NEW BEST" not in eval_out
+    assert "invariants=" in eval_out
+    assert len(load_invariants(tmp_path / "ledger", "T0001")) == 3
+
+    assert cli_main(["eval", "--kind", "explore", "--hypothesis", "unfenced-allow", "--allow-gate-fail"]) == 0
+    capsys.readouterr()
+    assert cli_main(["failures", "T0002"]) == 0
+    fail_out = capsys.readouterr().out
+    assert "Formal invariant violations" in fail_out and "invariant:mutual_exclusion" in fail_out
+
+    assert cli_main(["status"]) == 0
+    st_out = capsys.readouterr().out
+    assert "inv=" in st_out
+
+    # 4. Wire contrast + 2-wire fallback in check_equivalence_and_ops
+    wc = summarize_wire_contrast(
+        {"wires": {"same_w": "x", "diff_w": 1}},
+        {"wires": {"same_w": "x", "diff_w": 2}},
+        "A",
+        "B",
+    )
+    assert wc == {"collapsed": ["same_w"], "diverged": {"diff_w": "1 vs 2"}}
+
+    import types
+    m = types.SimpleNamespace(decide=lambda o, s=None: o["x"] + 1)
+    eq_out = check_equivalence_and_ops(m, lambda o: o["x"] + 1, [{"x": 5}], max_ops=1)
+    assert all(o.passed for o in eq_out)
+
+    # 5. TrackedInt ops counter counts bitvec kernel correctly
+    m_bad = types.SimpleNamespace(decide=lambda o, s=None: (o["x"] + 1) if o["x"] > 0 else 0)
+    bad_out = check_equivalence_and_ops(m_bad, lambda o: o["x"] + 1, [{"x": 5}], max_ops=2, ban_branches=True)
+    assert any(not o.passed for o in bad_out)
+

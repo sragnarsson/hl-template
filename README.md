@@ -75,10 +75,10 @@ uv run hl diff <best_a> <best_b>
 
 ## Meta-HL: Evolving `hl-template` Itself
 
-You can apply Heuristic Learning directly to **`hl-template` itself** (`hl/*.py`, `AGENTS.md`, `SKILL.md`) with zero third-party repos:
+You can apply Heuristic Learning directly to **`hl-template` itself** (`hl/*.py`, `AGENTS.md`, `SKILL.md`) with zero third-party dependencies (`dependencies = []`):
 
 ```bash
-# Score the template repo across 10 deterministic meta-probes (lunar_physics + shifting_triage)
+# Score the template repo across 14 deterministic meta-probes (4 orthogonal domains)
 uv run python meta/evaluate_template.py
 
 # Run controlled 2x2 / multi-variant ablations (paths or recorded trial IDs)
@@ -88,6 +88,29 @@ uv run hl ablate --base policy_base.py policy_a.py policy_b.py policy_ab.py
 uv run hl restore best
 ```
 
+## Formal Methods Plug-In Recipes (`hl/formal.py`)
+
+Any `task/adapter.py` may expose `check_invariants(policy_module) -> list[SampleOutcome]`, EoP caps (`MAX_AST_NODES`, `MAX_POLICY_BYTES`, `MAX_P95_MS`), and `ALLOWED_IMPORTS`. Three stdlib combinators ship in `hl/formal.py`: `check_bfo_symmetry`, `check_state_invariants` (BFS shortest counterexample traces), and `check_equivalence_and_ops` (`TrackedInt` op counts + branch bans).
+
+External formal tools plug directly into `check_invariants` or `referee/` with zero core dependencies:
+
+```python
+# Quint (quint verify --out-itf) -> check_invariants counterexample adapter
+def check_invariants(policy_module):
+    out = subprocess.run(["quint", "verify", "spec.qnt", "--out-itf=ce.json"], capture_output=True)
+    if out.returncode == 0:
+        return [SampleOutcome("inv:quint", True, 1.0, "ok", "ok", {}, 0.0)]
+    return [SampleOutcome("inv:quint", False, 0.0, "violated", "holds", {"itf": "ce.json"}, 0.0, "quint_ce")]
+```
+
+```python
+# Lean 4 (bv_decide + #print axioms) -> sealed referee proof gate
+def verify_lean_proof(freeze_dir: Path) -> bool:
+    code = subprocess.run(["lake", "env", "lean", "Proof.lean"], cwd=freeze_dir, check=False)
+    src = (freeze_dir / "Proof.lean").read_text(encoding="utf-8")
+    return code.returncode == 0 and "sorry" not in src and "native_decide" not in src
+```
+
 See [`meta/README.md`](meta/README.md) for the live A/B agent meta-tournament protocol comparing two branches of `hl-template` on identical tasks and trial budgets.
 
 ## Directory Layout
@@ -95,10 +118,10 @@ See [`meta/README.md`](meta/README.md) for the live A/B agent meta-tournament pr
 - `AGENTS.md` — concise operating manual for local & cloud coding agents.
 - `.agents/environment.json` — idempotent `uv` environment setup.
 - `.agents/skills/explore-policy/SKILL.md` — reusable Heuristic Learning protocol & trigger→probe table.
-- `hl/` — core HL framework (`protocol.py`, `ledger.py`, `harness.py`, `cli.py`).
-- `meta/` — Meta-HL self-evaluation harness (`evaluate_template.py`, `tasks/lunar_physics.py`, `tasks/shifting_triage.py`).
+- `hl/` — core zero-dependency HL framework (`protocol.py`, `formal.py`, `ledger.py`, `harness.py`, `cli.py`).
+- `meta/` — Meta-HL self-evaluation harness (`evaluate_template.py`, `tasks/{lunar_physics,shifting_triage,protocol_lease,bitvec_superopt}.py`).
 - `task/` — swappable domain adapter & `golden.json` regressions.
 - `policy/` — runtime-only code policy (`current.py`).
-- `ledger/` — persistent memory (`trials.jsonl`, `summary.csv`, `failed_directions.md`, `meta_rules.md`; local `traces/` & `policies/` snapshots ignored by git).
+- `ledger/` — persistent memory (`trials.jsonl`, `summary.csv`, `failed_directions.md`, `meta_rules.md`; local `traces/`, `policies/`, & `invariants/` ignored by git).
 - `freeze/` — immutable SHA-256-stamped submissions.
 - `referee/` — sealed held-out evaluation (forbidden during search).

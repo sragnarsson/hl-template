@@ -39,3 +39,6 @@ Always maintain two records:
 | Adding an observation hurts score, removing it also hurts score | Hold all other steps fixed and test using that observation at different stages. Separate new-information gain from capacity/noise interference. |
 | Combining improvements `A` and `B` makes gains unstable | Run `uv run hl ablate --base base.py a.py b.py ab.py` on identical inputs at exact deployment precision. Keep only mechanisms that retain unique fixes. |
 | `OVERFIT WARNING` (`>12%` relative gap) or small-split gain reverses | Pause tuning immediately; replace train-split memorization or brittle thresholds with generalizable physics/intent signals. Use `uv run hl trace <trial> <sample_id>` to inspect mid-episode divergence. |
+| `REJECTED_INVARIANT` (`bfo_ic_leakage`, `invariant:*`, `equiv_mismatch`) | Fix the minimal counterexample in `hl failures` (shortest BFS trace, IC swap, or hex mismatch) *before* optimizing dev score. |
+| Collapsed wire or ambiguous `FAIL` vs `NEAR` intermediate state | Emit `diagnostics["wires"]` and accept `_do=None`; run `uv run hl failures --do` to locate the minimal wire cut flipping `FAIL -> PASS`. |
+| `eop_*_cap` (`MAX_AST_NODES`, `MAX_P95_MS`, `max_ops`, branch ban) | Replace loops/rollouts/branches with closed-form, algebraic, or bitwise primitives (`--kind pivot` or `--kind compress`). |

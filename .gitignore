@@ -8,8 +8,9 @@ dist/
 build/
 *.egg-info/
 
-# Local scratch & heavy traces (keep ledger/trials.jsonl, summary.csv, failed_directions.md, meta_rules.md tracked)
+# Local scratch, heavy traces, & policy snapshots (keep ledger/trials.jsonl, summary.csv, failed_directions.md, meta_rules.md tracked)
 ledger/traces/
+ledger/policies/
 runs/
 .DS_Store
 .env

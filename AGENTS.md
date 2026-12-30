@@ -16,13 +16,14 @@ This repository uses **Heuristic Learning (HL)**: an offline coding agent iterat
 uv sync                                                           # Install dev dependencies
 uv run pytest                                                     # Framework unit & integration tests
 uv run ruff check .                                               # Lint check
-uv run python meta/evaluate_template.py                           # Meta-HL harness self-audit (8 probes)
+uv run python meta/evaluate_template.py                           # Meta-HL harness self-audit (10 probes)
 uv run hl eval --kind explore --hypothesis "Baseline"             # Exit 1 on REJECTED_GOLDEN (--allow-golden-fail overrides)
 uv run hl status                                                  # Best trial, pass rates, overfit gaps, 2-round guardrail
 uv run hl failures --split val --tag <tag>                        # Compact contrastive failure vs. deduplicated near-pass pairs
 uv run hl trace T0001 <sample_id> --waypoints 12                  # Inspect one sample's downsampled mid-episode trace
 uv run hl diff T0001 T0002                                        # Sample-level flips + golden/LOC/AST/byte deltas
 uv run hl ablate --base a.py b.py c.py                            # Controlled 2x2 / multi-variant ablation
+uv run hl restore best                                            # Byte-exact SHA-256 restore from ledger/policies/ (T0004|best|best-raw)
 uv run hl freeze v1                                               # SHA-256 export; verifies match with best_dev_trial (--force overrides)
 ```
 

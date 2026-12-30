@@ -96,17 +96,38 @@ def compact_value(
     return val
 
 
-def downsample_sequence(seq: list[Any], waypoints: int = 12) -> list[dict[str, Any]]:
-    """Return evenly spaced waypoints including the first and last indices."""
+def downsample_sequence(
+    seq: list[Any],
+    waypoints: int = 12,
+    *,
+    trim_constant_tail: bool = True,
+) -> list[dict[str, Any]]:
+    """Return evenly spaced waypoints including active endpoints, trimming padded tails."""
     n = len(seq)
     if n == 0:
         return []
-    if waypoints <= 1 or n == 1:
-        return [{"step": 0, "value": seq[0]}]
-    if n <= waypoints:
-        return [{"step": i, "value": val} for i, val in enumerate(seq)]
-    indices = sorted({round(i * (n - 1) / (waypoints - 1)) for i in range(waypoints)})
-    return [{"step": idx, "value": seq[idx]} for idx in indices]
+    effective_end = n - 1
+    trimmed = 0
+    if trim_constant_tail and n >= 3:
+        while effective_end > 0 and seq[effective_end - 1] == seq[-1]:
+            effective_end -= 1
+        trimmed = (n - 1) - effective_end
+        if trimmed < 2:
+            effective_end = n - 1
+            trimmed = 0
+
+    active_len = effective_end + 1
+    if waypoints <= 1 or active_len == 1:
+        result: list[dict[str, Any]] = [{"step": 0, "value": seq[0]}]
+    elif active_len <= waypoints:
+        result = [{"step": i, "value": seq[i]} for i in range(active_len)]
+    else:
+        indices = sorted({round(i * (active_len - 1) / (waypoints - 1)) for i in range(waypoints)})
+        result = [{"step": idx, "value": seq[idx]} for idx in indices]
+
+    if trimmed >= 2:
+        result[-1]["repeated_until_step"] = n - 1
+    return result
 
 
 def check_overfit_warning(record: TrialRecord, max_gap: float = 0.12) -> str | None:
@@ -115,9 +136,18 @@ def check_overfit_warning(record: TrialRecord, max_gap: float = 0.12) -> str | N
         return None
     if record.dev_train_score <= 0 and record.dev_val_score <= 0:
         return None
+    if record.dev_val_score < 0 and record.pass_rate < 0.5:
+        return None
     scale = max(1.0, abs(record.dev_train_score), abs(record.dev_val_score))
     rel_gap = record.overfit_gap / scale
     if rel_gap > max_gap:
+        if record.split_regime == "stress":
+            return (
+                f"STRESS-SPLIT GAP: dev_train={record.dev_train_score:.4f} vs "
+                f"dev_val={record.dev_val_score:.4f} (gap=+{record.overfit_gap:.4f}, "
+                f"{rel_gap:.1%} relative > {max_gap:.0%}). "
+                "Policy underperforms on harder val regime; inspect `uv run hl failures --split val`."
+            )
         return (
             f"OVERFIT WARNING: dev_train={record.dev_train_score:.4f} vs "
             f"dev_val={record.dev_val_score:.4f} (gap=+{record.overfit_gap:.4f}, "
@@ -137,6 +167,10 @@ def summary_csv_path(ledger_dir: Path) -> Path:
 
 def trace_path(ledger_dir: Path, trial_id: str) -> Path:
     return ledger_dir / "traces" / f"{trial_id}.jsonl"
+
+
+def policy_snapshot_path(ledger_dir: Path, trial_id: str) -> Path:
+    return ledger_dir / "policies" / f"{trial_id}.py"
 
 
 def load_trials(ledger_dir: Path) -> list[TrialRecord]:
@@ -163,7 +197,13 @@ def best_valid_trial(trials: list[TrialRecord]) -> TrialRecord | None:
     return max(valid, key=lambda t: (round(t.dev_score, 9), -t.policy.ast_nodes, -t.policy.bytes))
 
 
-def append_trial(ledger_dir: Path, record: TrialRecord, outcomes: list[SampleOutcome]) -> None:
+def append_trial(
+    ledger_dir: Path,
+    record: TrialRecord,
+    outcomes: list[SampleOutcome],
+    *,
+    policy_bytes: bytes | None = None,
+) -> None:
     ledger_dir.mkdir(parents=True, exist_ok=True)
     t_path = trials_path(ledger_dir)
     with t_path.open("a", encoding="utf-8") as fh:
@@ -174,6 +214,11 @@ def append_trial(ledger_dir: Path, record: TrialRecord, outcomes: list[SampleOut
     with trace_path(ledger_dir, record.trial_id).open("w", encoding="utf-8") as fh:
         for outcome in outcomes:
             fh.write(json.dumps(outcome.to_dict(), sort_keys=False) + "\n")
+
+    if policy_bytes is not None:
+        snap_path = policy_snapshot_path(ledger_dir, record.trial_id)
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        snap_path.write_bytes(policy_bytes)
 
     _rewrite_summary_csv(ledger_dir, load_trials(ledger_dir))
 

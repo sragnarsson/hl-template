@@ -84,6 +84,7 @@ class TrialRecord:
     dev_train_score: float | None = None
     dev_val_score: float | None = None
     overfit_gap: float | None = None
+    split_regime: str = "iid"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -95,6 +96,7 @@ class TrialRecord:
         payload.setdefault("dev_train_score", None)
         payload.setdefault("dev_val_score", None)
         payload.setdefault("overfit_gap", None)
+        payload.setdefault("split_regime", "iid")
         return cls(**payload)
 
 

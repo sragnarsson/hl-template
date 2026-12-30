@@ -17,7 +17,13 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from hl.ledger import append_trial, best_valid_trial, load_trials, next_trial_id
+from hl.ledger import (
+    append_trial,
+    best_valid_trial,
+    load_trials,
+    next_trial_id,
+    policy_snapshot_path,
+)
 from hl.protocol import (
     EvalReport,
     PolicyMetrics,
@@ -218,6 +224,7 @@ def run_dev_eval(
         )
         is_new_best = better_score or tied_smaller
 
+    split_regime = str(getattr(adapter_mod, "SPLIT_REGIME", "iid"))
     record = TrialRecord(
         trial_id=trial_id,
         timestamp_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -238,10 +245,11 @@ def run_dev_eval(
         dev_train_score=dev_train_score,
         dev_val_score=dev_val_score,
         overfit_gap=overfit_gap,
+        split_regime=split_regime,
     )
 
     if not dry_run:
-        append_trial(ledger_dir, record, dev_outcomes)
+        append_trial(ledger_dir, record, dev_outcomes, policy_bytes=policy_path.read_bytes())
 
     return EvalReport(record=record, outcomes=dev_outcomes, golden_failures=golden_failures)
 
@@ -317,6 +325,51 @@ def run_ablation(
     return base_entry, entries
 
 
+def restore_policy(
+    repo_root: Path,
+    target: str,
+    *,
+    policy_path: Path | None = None,
+    ledger_dir: Path | None = None,
+) -> TrialRecord:
+    """Restore a policy file byte-for-byte from a SHA-256-verified trial snapshot."""
+    policy_path = policy_path or (repo_root / "policy" / "current.py")
+    ledger_dir = ledger_dir or (repo_root / "ledger")
+
+    trials = load_trials(ledger_dir)
+    if not trials:
+        raise ValueError("No trials recorded in ledger.")
+
+    if target == "best":
+        record = best_valid_trial(trials)
+        if record is None:
+            raise ValueError(
+                "No golden-passing trial recorded in ledger. Specify a trial ID or 'best-raw'."
+            )
+    elif target == "best-raw":
+        record = max(
+            trials, key=lambda t: (round(t.dev_score, 9), -t.policy.ast_nodes, -t.policy.bytes)
+        )
+    else:
+        record = next((t for t in trials if t.trial_id == target), None)
+        if record is None:
+            raise ValueError(f"Trial '{target}' not found in ledger.")
+
+    snap = policy_snapshot_path(ledger_dir, record.trial_id)
+    if not snap.exists():
+        raise FileNotFoundError(f"Policy snapshot not found for {record.trial_id}: {snap}")
+    actual = sha256_file(snap)
+    if actual != record.policy.sha256:
+        raise ValueError(
+            f"Snapshot SHA-256 mismatch for {record.trial_id}: "
+            f"expected {record.policy.sha256[:12]}, got {actual[:12]}"
+        )
+
+    policy_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(snap, policy_path)
+    return record
+
+
 def freeze_policy(
     repo_root: Path,
     name: str,
@@ -336,6 +389,7 @@ def freeze_policy(
     trials = load_trials(ledger_dir)
     best = best_valid_trial(trials)
     matches_best = best is not None and metrics.sha256 == best.policy.sha256
+    matched_trial = next((t for t in reversed(trials) if t.policy.sha256 == metrics.sha256), None)
 
     if trials and not matches_best and not allow_non_best:
         if best is None:
@@ -375,6 +429,8 @@ def freeze_policy(
         "policy_metrics": metrics.to_dict(),
         "best_dev_trial": best.to_dict() if best else None,
         "matches_best_dev_trial": matches_best,
+        "matched_trial_id": matched_trial.trial_id if matched_trial else None,
+        "forced": bool(allow_non_best and trials and not matches_best),
         "files": files_manifest,
     }
     (dest / "manifest.json").write_text(

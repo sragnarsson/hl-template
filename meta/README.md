@@ -5,7 +5,7 @@
 ## Two Ways to Run Meta-HL
 
 ### 1. Fast Deterministic Harness Audit (<1s)
-Scores `hl-template` across **8 meta-probes** built directly from real failure modes encountered in our `LunarLander-v3` and `Gmail 13-Label Triage` runs (context-budget compactness, unseen-sender overfit detection, 2-round pause precision, golden gating, 2×2 ablation isolation, episodic parity, and tamper-proof freeze):
+Scores `hl-template` across **10 meta-probes** built directly from real failure modes encountered in our `LunarLander-v3` and `Gmail 13-Label Triage` runs (context-budget compactness, unseen-sender overfit detection, 2-round pause precision, golden gating, 2×2 ablation isolation, episodic parity, policy snapshots/restore, forced-freeze provenance, and tamper-proof freeze):
 
 ```bash
 uv run python meta/evaluate_template.py

@@ -9,7 +9,13 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from hl.harness import freeze_policy, run_ablation, run_dev_eval, verify_frozen_manifest
+from hl.harness import (
+    freeze_policy,
+    restore_policy,
+    run_ablation,
+    run_dev_eval,
+    verify_frozen_manifest,
+)
 from hl.ledger import (
     best_valid_trial,
     check_anti_tuning_guardrail,
@@ -20,6 +26,7 @@ from hl.ledger import (
     find_contrastive_pairs,
     load_trace,
     load_trials,
+    policy_snapshot_path,
 )
 
 
@@ -139,8 +146,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print(header)
         for a, b in summary.fixed[: args.limit]:
             print(
-                f"  + {b.sample_id}: {compact_value(a.prediction)!r} -> "
-                f"{compact_value(b.prediction)!r} (target={b.target!r})"
+                f"  + {b.sample_id}: {compact_value(a.prediction, max_dict=12)!r} -> "
+                f"{compact_value(b.prediction, max_dict=12)!r} (target={b.target!r})"
             )
     if summary.regressed:
         header = (
@@ -151,8 +158,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print(header)
         for a, b in summary.regressed[: args.limit]:
             print(
-                f"  - {b.sample_id}: {compact_value(a.prediction)!r} -> "
-                f"{compact_value(b.prediction)!r} (target={b.target!r})"
+                f"  - {b.sample_id}: {compact_value(a.prediction, max_dict=12)!r} -> "
+                f"{compact_value(b.prediction, max_dict=12)!r} (target={b.target!r})"
             )
     if summary.failure_tag_counts_b:
         print("\nRemaining failure tags:")
@@ -164,7 +171,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
 def cmd_failures(args: argparse.Namespace) -> int:
     root = _repo_root()
     ledger_dir = root / "ledger"
-    trial_id = args.trial_id
+    trial_id = args.trial_id or args.trial_flag
     if not trial_id:
         trials = load_trials(ledger_dir)
         if not trials:
@@ -190,10 +197,15 @@ def cmd_failures(args: argparse.Namespace) -> int:
     if args.tag:
         filters.append(f"tag={args.tag}")
     filter_note = f" [{', '.join(filters)}]" if filters else ""
+    showing = (
+        f"(showing {len(pairs)} of {total_matching}; use --limit N)"
+        if total_matching > len(pairs)
+        else f"(showing {len(pairs)} of {total_matching})"
+    )
 
     print(
         f"Contrastive failure analysis for {trial_id}{filter_note}: "
-        f"{total_matching} failures (showing {len(pairs)} of {total_matching})"
+        f"{total_matching} failures {showing}"
     )
     if tag_counts:
         tags_str = ", ".join(f"{t}={c}" for t, c in tag_counts.most_common())
@@ -226,13 +238,18 @@ def cmd_failures(args: argparse.Namespace) -> int:
     return 0
 
 
-def _downsample_diag(obj: Any, waypoints: int) -> Any:
+def _downsample_diag(obj: Any, waypoints: int, *, trim_constant_tail: bool = True) -> Any:
     if isinstance(obj, list):
         if len(obj) > waypoints:
-            return downsample_sequence(obj, waypoints=waypoints)
-        return [_downsample_diag(x, waypoints) for x in obj]
+            return downsample_sequence(
+                obj, waypoints=waypoints, trim_constant_tail=trim_constant_tail
+            )
+        return [_downsample_diag(x, waypoints, trim_constant_tail=trim_constant_tail) for x in obj]
     if isinstance(obj, dict):
-        return {k: _downsample_diag(v, waypoints) for k, v in obj.items()}
+        return {
+            k: _downsample_diag(v, waypoints, trim_constant_tail=trim_constant_tail)
+            for k, v in obj.items()
+        }
     return obj
 
 
@@ -251,17 +268,29 @@ def cmd_trace(args: argparse.Namespace) -> int:
     )
     print(f"  prediction:  {json.dumps(match.prediction)}")
     print(f"  obs_summary: {json.dumps(match.obs_summary)}")
-    diag = match.diagnostics if args.raw else _downsample_diag(match.diagnostics, args.waypoints)
+    diag = (
+        match.diagnostics
+        if args.raw
+        else _downsample_diag(match.diagnostics, args.waypoints, trim_constant_tail=not args.no_trim)
+    )
     print(f"  diagnostics: {json.dumps(diag)}")
     return 0
+
+
+def _resolve_policy_arg(root: Path, raw: str) -> Path:
+    path = Path(raw)
+    if path.exists():
+        return path
+    snap = policy_snapshot_path(root / "ledger", raw)
+    return snap if snap.exists() else path
 
 
 def cmd_ablate(args: argparse.Namespace) -> int:
     root = _repo_root()
     base, variants = run_ablation(
         root,
-        Path(args.base),
-        [Path(v) for v in args.variants],
+        _resolve_policy_arg(root, args.base),
+        [_resolve_policy_arg(root, v) for v in args.variants],
     )
     print(
         f"BASE {base.name:20s} | score={base.dev_score:8.4f} | pass={base.pass_rate:5.1%} "
@@ -273,6 +302,25 @@ def cmd_ablate(args: argparse.Namespace) -> int:
             f"| pass={v.pass_rate:5.1%} | gold={v.golden_passed}/{v.golden_total} "
             f"| +{len(v.fixed_ids)}/-{len(v.regressed_ids)} (unique={len(v.unique_fixes)}) | {v.bytes} B"
         )
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    root = _repo_root()
+    dest = Path(args.policy) if args.policy else None
+    try:
+        r = restore_policy(root, args.target, policy_path=dest)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"RESTORE FAILED: {exc}", file=sys.stderr)
+        return 1
+
+    dest_label = str(dest) if dest else "policy/current.py"
+    print(f"Restored {r.trial_id} -> {dest_label} (SHA-256 verified: {r.policy.sha256[:12]})")
+    print(
+        f"  score={r.dev_score:.4f} | pass={r.pass_rate:.1%} "
+        f"| golden={r.golden_passed}/{r.golden_total} "
+        f"| {r.policy.bytes} B, {r.policy.loc} LOC, {r.policy.ast_nodes} AST | status={r.status}"
+    )
     return 0
 
 
@@ -295,10 +343,12 @@ def cmd_freeze(args: argparse.Namespace) -> int:
     pm = manifest["policy_metrics"]
     best = manifest.get("best_dev_trial")
     best_str = f"{best['trial_id']} ({best['dev_score']:.4f})" if best else "none"
+    matched_str = manifest.get("matched_trial_id") or "none"
     print(f"Frozen submission '{manifest['name']}' -> {dest} (SHA-256 verified)")
     print(
         f"  policy.py: {pm['bytes']} B, {pm['loc']} LOC, {pm['ast_nodes']} AST "
-        f"| sha256={pm['sha256'][:12]} | best={best_str} matches_best={manifest.get('matches_best_dev_trial')}"
+        f"| sha256={pm['sha256'][:12]} | matched={matched_str} "
+        f"| best={best_str} matches_best={manifest.get('matches_best_dev_trial')}"
     )
     return 0
 
@@ -310,7 +360,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval = sub.add_parser("eval", help="Evaluate policy/current.py on dev split + golden cases")
     p_eval.add_argument("--kind", choices=["explore", "tune", "pivot", "compress"], required=True)
     p_eval.add_argument("--hypothesis", required=True, help="What this change tests")
-    p_eval.add_argument("--structure", default="default", help="Current policy structure family")
+    p_eval.add_argument(
+        "--structure",
+        "--structure-tag",
+        dest="structure",
+        default="default",
+        help="Current policy structure family",
+    )
     p_eval.add_argument("--policy", default=None, help="Optional alternate policy file path")
     p_eval.add_argument("--dry-run", action="store_true", help="Evaluate without writing to ledger")
     p_eval.add_argument(
@@ -334,6 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show failing samples paired with nearest passing neighbors for contrastive diagnosis",
     )
     p_fail.add_argument("trial_id", nargs="?", default=None)
+    p_fail.add_argument("--trial", dest="trial_flag", default=None, help="Alias for positional trial_id")
     p_fail.add_argument("--limit", type=int, default=5)
     p_fail.add_argument("--split", default=None, help="Filter failures by split (e.g. train, val)")
     p_fail.add_argument("--tag", default=None, help="Filter failures by failure_tag")
@@ -347,15 +404,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("sample_id")
     p_trace.add_argument("--waypoints", type=int, default=12)
     p_trace.add_argument("--raw", action="store_true", help="Print raw undownsampled diagnostics")
+    p_trace.add_argument(
+        "--no-trim",
+        action="store_true",
+        help="Keep constant-padded trailing steps when downsampling",
+    )
     p_trace.set_defaults(func=cmd_trace)
 
     p_ablate = sub.add_parser(
         "ablate",
         help="Run controlled multi-variant ablation on identical dev + golden splits",
     )
-    p_ablate.add_argument("--base", required=True, help="Baseline policy path")
-    p_ablate.add_argument("variants", nargs="+", help="One or more candidate variant policy paths")
+    p_ablate.add_argument("--base", required=True, help="Baseline policy path or trial ID")
+    p_ablate.add_argument(
+        "variants", nargs="+", help="One or more candidate variant policy paths or trial IDs"
+    )
     p_ablate.set_defaults(func=cmd_ablate)
+
+    p_restore = sub.add_parser(
+        "restore",
+        help="Restore policy/current.py byte-for-byte from a recorded trial snapshot",
+    )
+    p_restore.add_argument("target", help="Trial ID (e.g. T0004), 'best', or 'best-raw'")
+    p_restore.add_argument(
+        "--policy", default=None, help="Optional destination policy path (default: policy/current.py)"
+    )
+    p_restore.set_defaults(func=cmd_restore)
 
     p_freeze = sub.add_parser("freeze", help="Freeze policy + SHA-256 manifest for blind referee")
     p_freeze.add_argument("name", help="Submission name under freeze/<name>/")

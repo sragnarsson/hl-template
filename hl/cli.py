@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from collections import Counter
 from pathlib import Path
+from typing import Any
 
-from hl.harness import freeze_policy, run_ablation, run_dev_eval
+from hl.harness import freeze_policy, run_ablation, run_dev_eval, verify_frozen_manifest
 from hl.ledger import (
     best_valid_trial,
     check_anti_tuning_guardrail,
     check_overfit_warning,
     compact_value,
     diff_trials,
+    downsample_sequence,
     find_contrastive_pairs,
     load_trace,
     load_trials,
@@ -52,7 +56,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if report.golden_failures:
         print("  GOLDEN REGRESSIONS:")
         for fail in report.golden_failures:
-            pred = compact_value(fail.prediction)
+            pred = compact_value(fail.prediction, max_dict=12)
             print(f"    - {fail.sample_id}: pred={pred!r} target={fail.target!r}")
 
     overfit_msg = check_overfit_warning(r)
@@ -80,8 +84,16 @@ def cmd_status(_args: argparse.Namespace) -> int:
     if best:
         print(
             f"Current best:    {best.trial_id} | score={best.dev_score:.4f} "
-            f"| pass={best.pass_rate:.1%} | {best.policy.bytes} B ({best.policy.ast_nodes} AST) "
+            f"| pass={best.pass_rate:.1%} | {best.policy.bytes} B ({best.policy.loc}L/{best.policy.ast_nodes}A) "
             f"| structure={best.structure_tag}"
+        )
+    top_raw = max(trials, key=lambda t: round(t.dev_score, 9))
+    if top_raw.status == "rejected_golden" and (
+        best is None or round(top_raw.dev_score, 9) > round(best.dev_score, 9)
+    ):
+        print(
+            f"Note:            highest raw dev_score is {top_raw.trial_id} "
+            f"({top_raw.dev_score:.4f}, rejected_golden)"
         )
     print(f"Guardrail:       {guard.message}")
     print("\nRecent trials:")
@@ -90,8 +102,9 @@ def cmd_status(_args: argparse.Namespace) -> int:
         gap_str = f" gap={t.overfit_gap:+.3f}" if t.overfit_gap is not None else ""
         print(
             f"  {mark} {t.trial_id} [{t.kind:8s}|{t.structure_tag}] "
-            f"score={t.dev_score:.4f}{gap_str} golden={t.golden_passed}/{t.golden_total} "
-            f"{t.policy.bytes}B — {t.hypothesis}"
+            f"score={t.dev_score:.4f} pass={t.pass_rate:.1%}{gap_str} "
+            f"golden={t.golden_passed}/{t.golden_total} "
+            f"{t.policy.bytes}B/{t.policy.loc}L/{t.policy.ast_nodes}A — {t.hypothesis}"
         )
     return 0
 
@@ -107,7 +120,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print(
             f"Diff {ta.trial_id} -> {tb.trial_id}: "
             f"score {ta.dev_score:.4f} -> {tb.dev_score:.4f} ({tb.dev_score - ta.dev_score:+.4f}) | "
-            f"bytes {ta.policy.bytes} -> {tb.policy.bytes} ({tb.policy.bytes - ta.policy.bytes:+d} B)"
+            f"golden {ta.golden_passed}/{ta.golden_total} -> {tb.golden_passed}/{tb.golden_total} | "
+            f"bytes {ta.policy.bytes} -> {tb.policy.bytes} ({tb.policy.bytes - ta.policy.bytes:+d} B) | "
+            f"loc {ta.policy.loc} -> {tb.policy.loc} ({tb.policy.loc - ta.policy.loc:+d}) | "
+            f"ast {ta.policy.ast_nodes} -> {tb.policy.ast_nodes} ({tb.policy.ast_nodes - ta.policy.ast_nodes:+d})"
         )
     print(
         f"  Fixed: {len(summary.fixed)} | Regressed: {len(summary.regressed)} "
@@ -115,14 +131,24 @@ def cmd_diff(args: argparse.Namespace) -> int:
     )
 
     if summary.fixed:
-        print("\nFixed (wrong -> right):")
+        header = (
+            f"\nFixed (wrong -> right, showing {args.limit} of {len(summary.fixed)}; use --limit N):"
+            if len(summary.fixed) > args.limit
+            else "\nFixed (wrong -> right):"
+        )
+        print(header)
         for a, b in summary.fixed[: args.limit]:
             print(
                 f"  + {b.sample_id}: {compact_value(a.prediction)!r} -> "
                 f"{compact_value(b.prediction)!r} (target={b.target!r})"
             )
     if summary.regressed:
-        print("\nRegressed (right -> wrong):")
+        header = (
+            f"\nRegressed (right -> wrong, showing {args.limit} of {len(summary.regressed)}; use --limit N):"
+            if len(summary.regressed) > args.limit
+            else "\nRegressed (right -> wrong):"
+        )
+        print(header)
         for a, b in summary.regressed[: args.limit]:
             print(
                 f"  - {b.sample_id}: {compact_value(a.prediction)!r} -> "
@@ -147,11 +173,36 @@ def cmd_failures(args: argparse.Namespace) -> int:
         trial_id = trials[-1].trial_id
 
     outcomes = load_trace(ledger_dir, trial_id)
-    pairs = find_contrastive_pairs(outcomes, limit=args.limit)
-    print(f"Contrastive failure analysis for {trial_id} (showing up to {args.limit}):")
+    matching_failures = [
+        o
+        for o in outcomes
+        if not o.passed
+        and (args.split is None or o.split == args.split)
+        and (args.tag is None or o.failure_tag == args.tag)
+    ]
+    total_matching = len(matching_failures)
+    tag_counts = Counter(o.failure_tag or "unclassified" for o in matching_failures)
+    pairs = find_contrastive_pairs(outcomes, limit=args.limit, split=args.split, tag=args.tag)
+
+    filters = []
+    if args.split:
+        filters.append(f"split={args.split}")
+    if args.tag:
+        filters.append(f"tag={args.tag}")
+    filter_note = f" [{', '.join(filters)}]" if filters else ""
+
+    print(
+        f"Contrastive failure analysis for {trial_id}{filter_note}: "
+        f"{total_matching} failures (showing {len(pairs)} of {total_matching})"
+    )
+    if tag_counts:
+        tags_str = ", ".join(f"{t}={c}" for t, c in tag_counts.most_common())
+        print(f"  Tags: {tags_str}")
     if not pairs:
-        print("  Zero failures!")
+        print("  Zero matching failures!")
         return 0
+
+    seen_near: set[str] = set()
     for item in pairs:
         f = item["failure"]
         p = item["nearest_pass"]
@@ -160,10 +211,48 @@ def cmd_failures(args: argparse.Namespace) -> int:
         )
         print(f"       obs={compact_value(f.obs_summary)} diag={compact_value(f.diagnostics)}")
         if p is not None:
-            print(
-                f"  NEAR {p.sample_id} (dist={item['distance']}) score={p.score:.3f} target={p.target!r}"
-            )
-            print(f"       obs={compact_value(p.obs_summary)} diag={compact_value(p.diagnostics)}")
+            if p.sample_id in seen_near:
+                print(
+                    f"  NEAR {p.sample_id} (dist={item['distance']}, same passing neighbor as above)"
+                )
+            else:
+                seen_near.add(p.sample_id)
+                print(
+                    f"  NEAR {p.sample_id} (dist={item['distance']}) score={p.score:.3f} target={p.target!r}"
+                )
+                print(
+                    f"       obs={compact_value(p.obs_summary)} diag={compact_value(p.diagnostics)}"
+                )
+    return 0
+
+
+def _downsample_diag(obj: Any, waypoints: int) -> Any:
+    if isinstance(obj, list):
+        if len(obj) > waypoints:
+            return downsample_sequence(obj, waypoints=waypoints)
+        return [_downsample_diag(x, waypoints) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _downsample_diag(v, waypoints) for k, v in obj.items()}
+    return obj
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    root = _repo_root()
+    outcomes = load_trace(root / "ledger", args.trial_id)
+    match = next((o for o in outcomes if o.sample_id == args.sample_id), None)
+    if match is None:
+        print(f"Sample '{args.sample_id}' not found in trace {args.trial_id}.", file=sys.stderr)
+        return 1
+
+    print(
+        f"Trace {args.trial_id} / {match.sample_id} | split={match.split} "
+        f"| passed={match.passed} | score={match.score:.4f} | target={match.target!r} "
+        f"| tag={match.failure_tag} | latency_ms={match.latency_ms:.4f}"
+    )
+    print(f"  prediction:  {json.dumps(match.prediction)}")
+    print(f"  obs_summary: {json.dumps(match.obs_summary)}")
+    diag = match.diagnostics if args.raw else _downsample_diag(match.diagnostics, args.waypoints)
+    print(f"  diagnostics: {json.dumps(diag)}")
     return 0
 
 
@@ -190,13 +279,27 @@ def cmd_ablate(args: argparse.Namespace) -> int:
 def cmd_freeze(args: argparse.Namespace) -> int:
     root = _repo_root()
     extra = [Path(p) for p in args.artifact]
-    dest = freeze_policy(
-        root,
-        args.name,
-        policy_path=Path(args.policy) if args.policy else None,
-        extra_artifacts=extra,
+    try:
+        dest = freeze_policy(
+            root,
+            args.name,
+            policy_path=Path(args.policy) if args.policy else None,
+            extra_artifacts=extra,
+            allow_non_best=args.force,
+        )
+    except ValueError as exc:
+        print(f"FREEZE BLOCKED: {exc}", file=sys.stderr)
+        return 1
+
+    manifest = verify_frozen_manifest(dest)
+    pm = manifest["policy_metrics"]
+    best = manifest.get("best_dev_trial")
+    best_str = f"{best['trial_id']} ({best['dev_score']:.4f})" if best else "none"
+    print(f"Frozen submission '{manifest['name']}' -> {dest} (SHA-256 verified)")
+    print(
+        f"  policy.py: {pm['bytes']} B, {pm['loc']} LOC, {pm['ast_nodes']} AST "
+        f"| sha256={pm['sha256'][:12]} | best={best_str} matches_best={manifest.get('matches_best_dev_trial')}"
     )
-    print(f"Frozen submission written to {dest} (SHA-256 manifest verified).")
     return 0
 
 
@@ -232,7 +335,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_fail.add_argument("trial_id", nargs="?", default=None)
     p_fail.add_argument("--limit", type=int, default=5)
+    p_fail.add_argument("--split", default=None, help="Filter failures by split (e.g. train, val)")
+    p_fail.add_argument("--tag", default=None, help="Filter failures by failure_tag")
     p_fail.set_defaults(func=cmd_failures)
+
+    p_trace = sub.add_parser(
+        "trace",
+        help="Inspect one sample's execution trace with downsampled sequence waypoints",
+    )
+    p_trace.add_argument("trial_id")
+    p_trace.add_argument("sample_id")
+    p_trace.add_argument("--waypoints", type=int, default=12)
+    p_trace.add_argument("--raw", action="store_true", help="Print raw undownsampled diagnostics")
+    p_trace.set_defaults(func=cmd_trace)
 
     p_ablate = sub.add_parser(
         "ablate",
@@ -246,6 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_freeze.add_argument("name", help="Submission name under freeze/<name>/")
     p_freeze.add_argument("--policy", default=None)
     p_freeze.add_argument("--artifact", action="append", default=[], help="Extra artifact files")
+    p_freeze.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow freezing even when policy SHA-256 does not match best valid dev trial",
+    )
     p_freeze.set_defaults(func=cmd_freeze)
 
     return parser

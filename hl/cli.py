@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from hl.harness import (
+    PolicySecurityError,
     freeze_policy,
+    load_module_from_path,
     restore_policy,
     run_ablation,
     run_dev_eval,
@@ -24,9 +26,11 @@ from hl.ledger import (
     diff_trials,
     downsample_sequence,
     find_contrastive_pairs,
+    load_invariants,
     load_trace,
     load_trials,
     policy_snapshot_path,
+    summarize_wire_contrast,
 )
 
 
@@ -34,37 +38,72 @@ def _repo_root() -> Path:
     return Path.cwd()
 
 
+def _adapter_allowed_imports(root: Path) -> tuple[str, ...]:
+    adapter_path = root / "task" / "adapter.py"
+    if not adapter_path.exists():
+        return ()
+    try:
+        mod = load_module_from_path("hl_cli_adapter_meta", adapter_path)
+        return tuple(getattr(mod, "ALLOWED_IMPORTS", ()))
+    except (ImportError, OSError, SyntaxError, ValueError, AttributeError):
+        return ()
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     root = _repo_root()
-    report = run_dev_eval(
-        root,
-        kind=args.kind,
-        hypothesis=args.hypothesis,
-        structure_tag=args.structure,
-        policy_path=Path(args.policy) if args.policy else None,
-        dry_run=args.dry_run,
-    )
+    try:
+        report = run_dev_eval(
+            root,
+            kind=args.kind,
+            hypothesis=args.hypothesis,
+            structure_tag=args.structure,
+            policy_path=Path(args.policy) if args.policy else None,
+            dry_run=args.dry_run,
+        )
+    except PolicySecurityError as exc:
+        print(f"SECURITY/PURITY BLOCKED: {exc}", file=sys.stderr)
+        return 2
+
     r = report.record
     badge = "NEW BEST" if r.is_new_best else r.status.upper()
+    inv_str = (
+        f" | invariants={r.invariants_passed}/{r.invariants_total}"
+        if r.invariants_total is not None
+        else ""
+    )
     print(f"[{r.trial_id}] {badge} | kind={r.kind} | structure={r.structure_tag}")
     print(
         f"  dev_score={r.dev_score:.4f} | pass_rate={r.pass_rate:.1%} ({r.n_samples} samples) "
-        f"| golden={r.golden_passed}/{r.golden_total}"
+        f"| golden={r.golden_passed}/{r.golden_total}{inv_str}"
     )
     if r.dev_train_score is not None and r.dev_val_score is not None and r.overfit_gap is not None:
         print(
             f"  inner split: train={r.dev_train_score:.4f} | val={r.dev_val_score:.4f} "
             f"| gap={r.overfit_gap:+.4f}"
         )
+    tie_note = ""
+    if not args.dry_run and r.status == "kept" and not r.is_new_best:
+        best = best_valid_trial(load_trials(root / "ledger"))
+        if best is not None and round(r.dev_score, 9) == round(best.dev_score, 9):
+            tie_note = f" | tie-break: {best.trial_id} has <= AST/bytes"
     print(
         f"  policy: {r.policy.bytes} B, {r.policy.loc} LOC, {r.policy.ast_nodes} AST nodes "
-        f"| p95={r.p95_latency_ms:.3f} ms"
+        f"| p95={r.p95_latency_ms:.3f} ms{tie_note}"
     )
     if report.golden_failures:
         print("  GOLDEN REGRESSIONS:")
         for fail in report.golden_failures:
             pred = compact_value(fail.prediction, max_dict=12)
             print(f"    - {fail.sample_id}: pred={pred!r} target={fail.target!r}")
+    if report.invariant_failures:
+        print("  INVARIANT / CONTRACT VIOLATIONS:")
+        for fail in report.invariant_failures[:5]:
+            obs_s = compact_value(fail.obs_summary, max_dict=16, max_str=140)
+            pred = compact_value(fail.prediction, max_dict=16, max_str=140)
+            print(
+                f"    - {fail.sample_id} [{fail.failure_tag}]: "
+                f"obs={obs_s} pred={pred!r} target={fail.target!r}"
+            )
 
     overfit_msg = check_overfit_warning(r)
     if overfit_msg:
@@ -74,7 +113,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         guard = check_anti_tuning_guardrail(load_trials(root / "ledger"))
         if guard.should_pause:
             print(f"  WARNING: {guard.message}")
-    return 1 if (report.golden_failures and not args.allow_golden_fail) else 0
+    gate_failed = bool(report.golden_failures or report.invariant_failures)
+    return 1 if (gate_failed and not args.allow_golden_fail) else 0
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
@@ -95,22 +135,32 @@ def cmd_status(_args: argparse.Namespace) -> int:
             f"| structure={best.structure_tag}"
         )
     top_raw = max(trials, key=lambda t: round(t.dev_score, 9))
-    if top_raw.status == "rejected_golden" and (
+    if top_raw.status in ("rejected_golden", "rejected_invariant") and (
         best is None or round(top_raw.dev_score, 9) > round(best.dev_score, 9)
     ):
         print(
             f"Note:            highest raw dev_score is {top_raw.trial_id} "
-            f"({top_raw.dev_score:.4f}, rejected_golden)"
+            f"({top_raw.dev_score:.4f}, {top_raw.status})"
         )
     print(f"Guardrail:       {guard.message}")
     print("\nRecent trials:")
     for t in trials[-8:]:
         mark = "*" if best and t.trial_id == best.trial_id else " "
         gap_str = f" gap={t.overfit_gap:+.3f}" if t.overfit_gap is not None else ""
+        inv_str = (
+            f" inv={t.invariants_passed}/{t.invariants_total}"
+            if t.invariants_total is not None
+            else ""
+        )
+        rej_tag = (
+            " [REJ_GOLD]"
+            if t.status == "rejected_golden"
+            else (" [REJ_INV]" if t.status == "rejected_invariant" else "")
+        )
         print(
-            f"  {mark} {t.trial_id} [{t.kind:8s}|{t.structure_tag}] "
+            f"  {mark} {t.trial_id} [{t.kind:8s}|{t.structure_tag}]{rej_tag} "
             f"score={t.dev_score:.4f} pass={t.pass_rate:.1%}{gap_str} "
-            f"golden={t.golden_passed}/{t.golden_total} "
+            f"golden={t.golden_passed}/{t.golden_total}{inv_str} "
             f"{t.policy.bytes}B/{t.policy.loc}L/{t.policy.ast_nodes}A — {t.hypothesis}"
         )
     return 0
@@ -179,6 +229,17 @@ def cmd_failures(args: argparse.Namespace) -> int:
             return 1
         trial_id = trials[-1].trial_id
 
+    inv_failures = [o for o in load_invariants(ledger_dir, trial_id) if not o.passed]
+    if inv_failures:
+        print(f"Formal invariant violations ({len(inv_failures)}):")
+        for inv in inv_failures[:3]:
+            obs_s = compact_value(inv.obs_summary, max_dict=16, max_str=140)
+            pred_s = compact_value(inv.prediction, max_dict=16, max_str=140)
+            diag_s = compact_value(inv.diagnostics, max_dict=16, max_str=140, max_list=8)
+            print(
+                f"  ! {inv.sample_id} [{inv.failure_tag}] obs={obs_s} pred={pred_s} diag={diag_s}"
+            )
+
     outcomes = load_trace(ledger_dir, trial_id)
     matching_failures = [
         o
@@ -235,6 +296,11 @@ def cmd_failures(args: argparse.Namespace) -> int:
                 print(
                     f"       obs={compact_value(p.obs_summary)} diag={compact_value(p.diagnostics)}"
                 )
+                wc = summarize_wire_contrast(f.diagnostics, p.diagnostics, f.target, p.target)
+                if wc is not None:
+                    print(
+                        f"       wires: collapsed={wc['collapsed']} diverged={wc['diverged']}"
+                    )
     return 0
 
 
@@ -287,19 +353,33 @@ def _resolve_policy_arg(root: Path, raw: str) -> Path:
 
 def cmd_ablate(args: argparse.Namespace) -> int:
     root = _repo_root()
-    base, variants = run_ablation(
-        root,
-        _resolve_policy_arg(root, args.base),
-        [_resolve_policy_arg(root, v) for v in args.variants],
+    try:
+        base, variants = run_ablation(
+            root,
+            _resolve_policy_arg(root, args.base),
+            [_resolve_policy_arg(root, v) for v in args.variants],
+        )
+    except PolicySecurityError as exc:
+        print(f"SECURITY/PURITY BLOCKED: {exc}", file=sys.stderr)
+        return 2
+    b_inv = (
+        f" | inv={base.invariants_passed}/{base.invariants_total}"
+        if base.invariants_total
+        else ""
     )
     print(
         f"BASE {base.name:20s} | score={base.dev_score:8.4f} | pass={base.pass_rate:5.1%} "
-        f"| gold={base.golden_passed}/{base.golden_total} | {base.bytes} B"
+        f"| gold={base.golden_passed}/{base.golden_total}{b_inv} | {base.bytes} B"
     )
     for v in variants:
+        v_inv = (
+            f" | inv={v.invariants_passed}/{v.invariants_total}"
+            if v.invariants_total
+            else ""
+        )
         print(
             f"VAR  {v.name:20s} | score={v.dev_score:8.4f} ({v.delta_vs_base:+.4f}) "
-            f"| pass={v.pass_rate:5.1%} | gold={v.golden_passed}/{v.golden_total} "
+            f"| pass={v.pass_rate:5.1%} | gold={v.golden_passed}/{v.golden_total}{v_inv} "
             f"| +{len(v.fixed_ids)}/-{len(v.regressed_ids)} (unique={len(v.unique_fixes)}) | {v.bytes} B"
         )
     return 0
@@ -334,7 +414,11 @@ def cmd_freeze(args: argparse.Namespace) -> int:
             policy_path=Path(args.policy) if args.policy else None,
             extra_artifacts=extra,
             allow_non_best=args.force,
+            extra_allowed_imports=_adapter_allowed_imports(root),
         )
+    except PolicySecurityError as exc:
+        print(f"SECURITY/PURITY BLOCKED: {exc}", file=sys.stderr)
+        return 2
     except ValueError as exc:
         print(f"FREEZE BLOCKED: {exc}", file=sys.stderr)
         return 1
@@ -371,8 +455,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--dry-run", action="store_true", help="Evaluate without writing to ledger")
     p_eval.add_argument(
         "--allow-golden-fail",
+        "--allow-gate-fail",
+        dest="allow_golden_fail",
         action="store_true",
-        help="Return exit code 0 even on golden regression (still recorded as rejected_golden)",
+        help="Return exit code 0 even on golden/invariant rejection (still recorded as rejected)",
     )
     p_eval.set_defaults(func=cmd_eval)
 

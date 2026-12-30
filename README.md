@@ -75,10 +75,10 @@ uv run hl diff <best_a> <best_b>
 
 ## Meta-HL: Evolving `hl-template` Itself
 
-You can apply Heuristic Learning directly to **`hl-template` itself** (`hl/*.py`, `AGENTS.md`, `SKILL.md`) with zero third-party repos:
+You can apply Heuristic Learning directly to **`hl-template` itself** (`hl/*.py`, `AGENTS.md`, `SKILL.md`) with zero third-party dependencies (`dependencies = []`):
 
 ```bash
-# Score the template repo across 10 deterministic meta-probes (lunar_physics + shifting_triage)
+# Score the template repo across 18 deterministic meta-probes (4 domains + live Lean 4 & Quint if installed)
 uv run python meta/evaluate_template.py
 
 # Run controlled 2x2 / multi-variant ablations (paths or recorded trial IDs)
@@ -88,6 +88,29 @@ uv run hl ablate --base policy_base.py policy_a.py policy_b.py policy_ab.py
 uv run hl restore best
 ```
 
+## Formal Methods Plug-In APIs (`hl/formal.py` & `hl/lift.py`)
+
+Any `task/adapter.py` may expose `check_invariants(policy_module) -> list[SampleOutcome]`, EoP caps (`MAX_AST_NODES`, `MAX_POLICY_BYTES`, `MAX_P95_MS`), and `ALLOWED_IMPORTS` — all **zero-dependency** (`dependencies = []`):
+
+- **`hl/formal.py` (Gate 1 fast stdlib checks):** `check_bfo_symmetry`, `check_state_invariants` (BFS shortest counterexample traces), `TrackedInt` + `check_equivalence_and_ops`, Stepanov EoP concept models (`Mat2`, `OrderedPair`, `check_eop_concept`), and typed BFO-Olog / Polynomial Functor contracts (`OlogSchema`, `PolySpec`, `check_olog_and_poly`).
+- **`hl/lift.py` (Gate 3 zero-translation-gap AST lifters):** Mechanically lifts `policy/current.py`'s exact AST into **Lean 4 `BitVec 64` + `bv_decide` + `#print axioms`** (`verify_lean_bitvec`, zero `sorryAx`) and **Quint `.qnt` + Apalache BMC / 1-step unbounded induction** (`verify_quint_spec`, with ITF counterexample extraction). Unsupported AST constructs fail fast with `PolicyLiftError`.
+
+```python
+from hl.lift import BitVecParam, verify_lean_bitvec, verify_quint_spec
+
+# 1. Universal BitVec 64 equivalence proof (zero translation gap, checks #print axioms)
+outcomes = verify_lean_bitvec(Path("policy/current.py"), params, spec_lean_body=spec_lean)
+
+# 2. Symbolic Quint/Apalache BMC + 1-step unbounded inductive proof + non-starvation
+outcomes = verify_quint_spec(
+    Path("policy/current.py"),
+    Path("meta/specs/protocol_lease.qnt").read_text(),
+    obs_fields,
+    invariants=("inv_inductive", "inv_non_starvation"),
+    inductive_init="init_inductive",
+)
+```
+
 See [`meta/README.md`](meta/README.md) for the live A/B agent meta-tournament protocol comparing two branches of `hl-template` on identical tasks and trial budgets.
 
 ## Directory Layout
@@ -95,10 +118,10 @@ See [`meta/README.md`](meta/README.md) for the live A/B agent meta-tournament pr
 - `AGENTS.md` — concise operating manual for local & cloud coding agents.
 - `.agents/environment.json` — idempotent `uv` environment setup.
 - `.agents/skills/explore-policy/SKILL.md` — reusable Heuristic Learning protocol & trigger→probe table.
-- `hl/` — core HL framework (`protocol.py`, `ledger.py`, `harness.py`, `cli.py`).
-- `meta/` — Meta-HL self-evaluation harness (`evaluate_template.py`, `tasks/lunar_physics.py`, `tasks/shifting_triage.py`).
+- `hl/` — core zero-dependency HL framework (`protocol.py`, `formal.py`, `lift.py`, `ledger.py`, `harness.py`, `cli.py`).
+- `meta/` — Meta-HL harness (`evaluate_template.py`, `specs/protocol_lease.qnt`, `tasks/{lunar_physics,shifting_triage,protocol_lease,bitvec_superopt}.py`).
 - `task/` — swappable domain adapter & `golden.json` regressions.
 - `policy/` — runtime-only code policy (`current.py`).
-- `ledger/` — persistent memory (`trials.jsonl`, `summary.csv`, `failed_directions.md`, `meta_rules.md`; local `traces/` & `policies/` snapshots ignored by git).
+- `ledger/` — persistent memory (`trials.jsonl`, `summary.csv`, `failed_directions.md`, `meta_rules.md`; local `traces/`, `policies/`, & `invariants/` ignored by git).
 - `freeze/` — immutable SHA-256-stamped submissions.
 - `referee/` — sealed held-out evaluation (forbidden during search).

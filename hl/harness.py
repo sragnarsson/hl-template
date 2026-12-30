@@ -8,9 +8,11 @@ import importlib.util
 import inspect
 import json
 import math
+import re
 import shutil
 import subprocess
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +36,87 @@ from hl.protocol import (
     TrialStatus,
 )
 
+DEFAULT_ALLOWED_IMPORTS = frozenset(
+    {
+        "__future__",
+        "math",
+        "cmath",
+        "statistics",
+        "collections",
+        "itertools",
+        "functools",
+        "operator",
+        "bisect",
+        "heapq",
+        "re",
+        "string",
+        "typing",
+        "dataclasses",
+        "enum",
+        "fractions",
+        "decimal",
+        "copy",
+        "array",
+        "struct",
+    }
+)
+FORBIDDEN_IMPORTS = frozenset(
+    {
+        "referee",
+        "hl",
+        "subprocess",
+        "socket",
+        "urllib",
+        "http",
+        "os",
+        "sys",
+        "pathlib",
+        "shutil",
+        "ctypes",
+        "importlib",
+        "pickle",
+        "marshal",
+        "builtins",
+    }
+)
+BANNED_CALL_NAMES = frozenset(
+    {
+        "open",
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "input",
+        "breakpoint",
+        "globals",
+        "locals",
+        "vars",
+        "delattr",
+        "setattr",
+    }
+)
+BANNED_DUNDER_ATTRS = frozenset(
+    {
+        "__subclasses__",
+        "__bases__",
+        "__mro__",
+        "__globals__",
+        "__builtins__",
+        "__code__",
+        "__closure__",
+        "__loader__",
+        "__spec__",
+        "__import__",
+        "__dict__",
+        "__class__",
+    }
+)
+_REFEREE_TOKEN_RE = re.compile(r"(^|[/\\.\s])referee([/\\.\s]|$)")
+
+
+class PolicySecurityError(ValueError):
+    """Raised when a candidate policy violates the static AST purity/security firewall."""
+
 
 @dataclass(frozen=True)
 class AblationEntry:
@@ -51,6 +134,62 @@ class AblationEntry:
     fixed_ids: list[str]
     regressed_ids: list[str]
     unique_fixes: list[str]
+    invariants_passed: int = 0
+    invariants_total: int = 0
+
+
+def verify_policy_ast(
+    source: str,
+    *,
+    filename: str = "<policy>",
+    extra_allowed_imports: Iterable[str] = (),
+) -> ast.Module:
+    """Statically verify pure-code policy AST against imports, escapes, and referee refs."""
+    tree = ast.parse(source, filename=filename)
+    allowed = DEFAULT_ALLOWED_IMPORTS | {pkg.split(".")[0] for pkg in extra_allowed_imports}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_pkg = alias.name.split(".")[0]
+                if root_pkg in FORBIDDEN_IMPORTS:
+                    raise PolicySecurityError(
+                        f"Forbidden import '{alias.name}' at line {node.lineno}"
+                    )
+                if root_pkg not in allowed:
+                    raise PolicySecurityError(
+                        f"Disallowed import '{alias.name}' at line {node.lineno}"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                raise PolicySecurityError(f"Relative import not allowed at line {node.lineno}")
+            root_pkg = (node.module or "").split(".")[0]
+            if root_pkg in FORBIDDEN_IMPORTS:
+                raise PolicySecurityError(
+                    f"Forbidden import from '{node.module}' at line {node.lineno}"
+                )
+            if root_pkg not in allowed:
+                raise PolicySecurityError(
+                    f"Disallowed import from '{node.module}' at line {node.lineno}"
+                )
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in BANNED_CALL_NAMES:
+                raise PolicySecurityError(
+                    f"Banned call '{node.func.id}()' at line {node.lineno}"
+                )
+        elif isinstance(node, ast.Attribute):
+            if node.attr in BANNED_DUNDER_ATTRS:
+                raise PolicySecurityError(
+                    f"Banned dunder attribute '{node.attr}' at line {node.lineno}"
+                )
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _REFEREE_TOKEN_RE.search(node.value)
+        ):
+            raise PolicySecurityError(
+                f"Forbidden 'referee' reference in string at line {node.lineno}"
+            )
+    return tree
 
 
 def sha256_file(path: Path) -> str:
@@ -86,6 +225,18 @@ def load_module_from_path(module_name: str, path: Path) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_verified_policy(
+    module_name: str,
+    path: Path,
+    *,
+    extra_allowed_imports: Iterable[str] = (),
+) -> ModuleType:
+    """Run static AST firewall before importing a candidate policy module."""
+    source = path.read_text(encoding="utf-8")
+    verify_policy_ast(source, filename=str(path), extra_allowed_imports=extra_allowed_imports)
+    return load_module_from_path(module_name, path)
 
 
 def current_git_commit(repo_root: Path) -> str:
@@ -172,6 +323,71 @@ def _split_scores(outcomes: list[SampleOutcome]) -> tuple[float | None, float | 
     return round(tr_mean, 6), round(va_mean, 6), round(tr_mean - va_mean, 6)
 
 
+def _collect_invariants(
+    adapter_mod: ModuleType,
+    policy_mod: ModuleType,
+    metrics: PolicyMetrics,
+    p95_latency_ms: float,
+) -> list[SampleOutcome]:
+    outcomes: list[SampleOutcome] = []
+    if hasattr(adapter_mod, "check_invariants"):
+        res = adapter_mod.check_invariants(policy_mod)
+        if res:
+            outcomes.extend(res)
+
+    max_ast = getattr(adapter_mod, "MAX_AST_NODES", None)
+    if max_ast is not None:
+        ok = metrics.ast_nodes <= int(max_ast)
+        outcomes.append(
+            SampleOutcome(
+                sample_id="inv:eop:max_ast_nodes",
+                passed=ok,
+                score=1.0 if ok else 0.0,
+                prediction=metrics.ast_nodes,
+                target=f"<={int(max_ast)}",
+                diagnostics={},
+                latency_ms=0.0,
+                failure_tag=None if ok else "eop_ast_cap",
+                obs_summary={"ast_nodes": metrics.ast_nodes, "cap": int(max_ast)},
+            )
+        )
+
+    max_bytes = getattr(adapter_mod, "MAX_POLICY_BYTES", None)
+    if max_bytes is not None:
+        ok = metrics.bytes <= int(max_bytes)
+        outcomes.append(
+            SampleOutcome(
+                sample_id="inv:eop:max_policy_bytes",
+                passed=ok,
+                score=1.0 if ok else 0.0,
+                prediction=metrics.bytes,
+                target=f"<={int(max_bytes)}",
+                diagnostics={},
+                latency_ms=0.0,
+                failure_tag=None if ok else "eop_bytes_cap",
+                obs_summary={"bytes": metrics.bytes, "cap": int(max_bytes)},
+            )
+        )
+
+    max_p95 = getattr(adapter_mod, "MAX_P95_MS", None)
+    if max_p95 is not None:
+        ok = p95_latency_ms <= float(max_p95)
+        outcomes.append(
+            SampleOutcome(
+                sample_id="inv:eop:max_p95_ms",
+                passed=ok,
+                score=1.0 if ok else 0.0,
+                prediction=round(p95_latency_ms, 4),
+                target=f"<={float(max_p95):.4f}",
+                diagnostics={},
+                latency_ms=0.0,
+                failure_tag=None if ok else "eop_latency_cap",
+                obs_summary={"p95_ms": round(p95_latency_ms, 4), "cap": float(max_p95)},
+            )
+        )
+    return outcomes
+
+
 def run_dev_eval(
     repo_root: Path,
     *,
@@ -189,8 +405,11 @@ def run_dev_eval(
     golden_path = golden_path or (repo_root / "task" / "golden.json")
     ledger_dir = ledger_dir or (repo_root / "ledger")
 
-    policy_mod = load_module_from_path("hl_policy_runtime", policy_path)
     adapter_mod = load_module_from_path("hl_task_adapter", adapter_path)
+    extra_imports = getattr(adapter_mod, "ALLOWED_IMPORTS", ())
+    policy_mod = load_verified_policy(
+        "hl_policy_runtime", policy_path, extra_allowed_imports=extra_imports
+    )
 
     dev_samples: list[Sample] = adapter_mod.load_dev_samples()
     dev_outcomes = evaluate_samples(policy_mod, adapter_mod, dev_samples)
@@ -205,6 +424,13 @@ def run_dev_eval(
     p95_latency = _percentile([o.latency_ms for o in dev_outcomes], 0.95)
     metrics = measure_policy(policy_path)
 
+    invariant_outcomes = _collect_invariants(adapter_mod, policy_mod, metrics, p95_latency)
+    invariant_failures = [o for o in invariant_outcomes if not o.passed]
+    invariants_total = len(invariant_outcomes) if invariant_outcomes else None
+    invariants_passed = (
+        (len(invariant_outcomes) - len(invariant_failures)) if invariant_outcomes else None
+    )
+
     existing = load_trials(ledger_dir)
     prev_best = best_valid_trial(existing)
     trial_id = next_trial_id(existing)
@@ -213,8 +439,11 @@ def run_dev_eval(
     if golden_failures:
         status: TrialStatus = "rejected_golden"
         is_new_best = False
+    elif invariant_failures:
+        status = "rejected_invariant"
+        is_new_best = False
     elif prev_best is None:
-        status = "baseline"
+        status = "baseline" if not existing else "kept"
         is_new_best = True
     else:
         status = "kept"
@@ -246,12 +475,25 @@ def run_dev_eval(
         dev_val_score=dev_val_score,
         overfit_gap=overfit_gap,
         split_regime=split_regime,
+        invariants_passed=invariants_passed,
+        invariants_total=invariants_total,
     )
 
     if not dry_run:
-        append_trial(ledger_dir, record, dev_outcomes, policy_bytes=policy_path.read_bytes())
+        append_trial(
+            ledger_dir,
+            record,
+            dev_outcomes,
+            policy_bytes=policy_path.read_bytes(),
+            invariant_outcomes=invariant_outcomes or None,
+        )
 
-    return EvalReport(record=record, outcomes=dev_outcomes, golden_failures=golden_failures)
+    return EvalReport(
+        record=record,
+        outcomes=dev_outcomes,
+        golden_failures=golden_failures,
+        invariant_failures=invariant_failures,
+    )
 
 
 def run_ablation(
@@ -262,21 +504,30 @@ def run_ablation(
     adapter_path: Path | None = None,
     golden_path: Path | None = None,
 ) -> tuple[AblationEntry, list[AblationEntry]]:
-    """Run controlled multi-variant ablation on identical dev + golden splits."""
+    """Run controlled multi-variant ablation on identical dev + golden + invariant splits."""
     adapter_path = adapter_path or (repo_root / "task" / "adapter.py")
     golden_path = golden_path or (repo_root / "task" / "golden.json")
     adapter_mod = load_module_from_path("hl_ablate_adapter", adapter_path)
+    extra_imports = getattr(adapter_mod, "ALLOWED_IMPORTS", ())
     dev_samples: list[Sample] = adapter_mod.load_dev_samples()
     golden_samples: list[Sample] = adapter_mod.load_golden_samples(golden_path)
 
-    def _eval_one(idx: int, path: Path) -> tuple[PolicyMetrics, list[SampleOutcome], int]:
-        mod = load_module_from_path(f"hl_ablate_pol_{idx}", path)
+    def _eval_one(
+        idx: int, path: Path
+    ) -> tuple[PolicyMetrics, list[SampleOutcome], int, int, int]:
+        mod = load_verified_policy(
+            f"hl_ablate_pol_{idx}", path, extra_allowed_imports=extra_imports
+        )
         dev_out = evaluate_samples(mod, adapter_mod, dev_samples)
         gold_out = evaluate_samples(mod, adapter_mod, golden_samples)
         gold_ok = sum(1 for o in gold_out if o.passed)
-        return measure_policy(path), dev_out, gold_ok
+        metrics = measure_policy(path)
+        p95_lat = _percentile([o.latency_ms for o in dev_out], 0.95)
+        inv_out = _collect_invariants(adapter_mod, mod, metrics, p95_lat)
+        inv_ok = sum(1 for o in inv_out if o.passed)
+        return metrics, dev_out, gold_ok, inv_ok, len(inv_out)
 
-    base_m, base_out, base_gold = _eval_one(0, base_policy)
+    base_m, base_out, base_gold, base_inv_ok, base_inv_tot = _eval_one(0, base_policy)
     base_score = sum(o.score for o in base_out) / max(1, len(base_out))
     base_pass_map = {o.sample_id: o.passed for o in base_out}
     base_entry = AblationEntry(
@@ -292,18 +543,22 @@ def run_ablation(
         fixed_ids=[],
         regressed_ids=[],
         unique_fixes=[],
+        invariants_passed=base_inv_ok,
+        invariants_total=base_inv_tot,
     )
 
     raw_variants = []
     for idx, vpath in enumerate(variant_policies, start=1):
-        vm, vout, vgold = _eval_one(idx, vpath)
+        vm, vout, vgold, vinv_ok, vinv_tot = _eval_one(idx, vpath)
         vscore = sum(o.score for o in vout) / max(1, len(vout))
         fixed = [o.sample_id for o in vout if o.passed and not base_pass_map[o.sample_id]]
         regressed = [o.sample_id for o in vout if not o.passed and base_pass_map[o.sample_id]]
-        raw_variants.append((vpath, vm, vout, vgold, vscore, fixed, regressed))
+        raw_variants.append((vpath, vm, vout, vgold, vscore, fixed, regressed, vinv_ok, vinv_tot))
 
     entries: list[AblationEntry] = []
-    for i, (vpath, vm, vout, vgold, vscore, fixed, regressed) in enumerate(raw_variants):
+    for i, (vpath, vm, vout, vgold, vscore, fixed, regressed, vinv_ok, vinv_tot) in enumerate(
+        raw_variants
+    ):
         others_fixed = set().union(*(set(rv[5]) for j, rv in enumerate(raw_variants) if j != i))
         unique = sorted(set(fixed) - others_fixed)
         entries.append(
@@ -320,6 +575,8 @@ def run_ablation(
                 fixed_ids=fixed,
                 regressed_ids=regressed,
                 unique_fixes=unique,
+                invariants_passed=vinv_ok,
+                invariants_total=vinv_tot,
             )
         )
     return base_entry, entries
@@ -344,7 +601,7 @@ def restore_policy(
         record = best_valid_trial(trials)
         if record is None:
             raise ValueError(
-                "No golden-passing trial recorded in ledger. Specify a trial ID or 'best-raw'."
+                "No valid (golden+invariant-passing) trial recorded in ledger. Specify a trial ID or 'best-raw'."
             )
     elif target == "best-raw":
         record = max(
@@ -379,12 +636,18 @@ def freeze_policy(
     ledger_dir: Path | None = None,
     freeze_root: Path | None = None,
     allow_non_best: bool = False,
+    extra_allowed_imports: Iterable[str] = (),
 ) -> Path:
     """Snapshot policy + optional learned artifacts with SHA-256 manifest for blind refereeing."""
     policy_path = policy_path or (repo_root / "policy" / "current.py")
     ledger_dir = ledger_dir or (repo_root / "ledger")
     freeze_root = freeze_root or (repo_root / "freeze")
 
+    verify_policy_ast(
+        policy_path.read_text(encoding="utf-8"),
+        filename=str(policy_path),
+        extra_allowed_imports=extra_allowed_imports,
+    )
     metrics = measure_policy(policy_path)
     trials = load_trials(ledger_dir)
     best = best_valid_trial(trials)
@@ -394,7 +657,7 @@ def freeze_policy(
     if trials and not matches_best and not allow_non_best:
         if best is None:
             raise ValueError(
-                "No golden-passing trial recorded in ledger. Iterate until golden passes or pass --force."
+                "No valid (golden+invariant-passing) trial recorded in ledger. Iterate until gates pass or pass --force."
             )
         raise ValueError(
             f"Policy {policy_path.name} (sha256={metrics.sha256[:12]}) does not match best valid trial "

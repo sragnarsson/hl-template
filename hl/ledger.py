@@ -173,6 +173,10 @@ def policy_snapshot_path(ledger_dir: Path, trial_id: str) -> Path:
     return ledger_dir / "policies" / f"{trial_id}.py"
 
 
+def invariants_path(ledger_dir: Path, trial_id: str) -> Path:
+    return ledger_dir / "invariants" / f"{trial_id}.jsonl"
+
+
 def load_trials(ledger_dir: Path) -> list[TrialRecord]:
     path = trials_path(ledger_dir)
     if not path.exists():
@@ -191,7 +195,7 @@ def next_trial_id(existing: list[TrialRecord]) -> str:
 
 
 def best_valid_trial(trials: list[TrialRecord]) -> TrialRecord | None:
-    valid = [t for t in trials if t.status != "rejected_golden"]
+    valid = [t for t in trials if t.status not in ("rejected_golden", "rejected_invariant")]
     if not valid:
         return None
     return max(valid, key=lambda t: (round(t.dev_score, 9), -t.policy.ast_nodes, -t.policy.bytes))
@@ -203,6 +207,7 @@ def append_trial(
     outcomes: list[SampleOutcome],
     *,
     policy_bytes: bytes | None = None,
+    invariant_outcomes: list[SampleOutcome] | None = None,
 ) -> None:
     ledger_dir.mkdir(parents=True, exist_ok=True)
     t_path = trials_path(ledger_dir)
@@ -215,12 +220,32 @@ def append_trial(
         for outcome in outcomes:
             fh.write(json.dumps(outcome.to_dict(), sort_keys=False) + "\n")
 
+    if invariant_outcomes:
+        inv_path = invariants_path(ledger_dir, record.trial_id)
+        inv_path.parent.mkdir(parents=True, exist_ok=True)
+        with inv_path.open("w", encoding="utf-8") as fh:
+            for outcome in invariant_outcomes:
+                fh.write(json.dumps(outcome.to_dict(), sort_keys=False) + "\n")
+
     if policy_bytes is not None:
         snap_path = policy_snapshot_path(ledger_dir, record.trial_id)
         snap_path.parent.mkdir(parents=True, exist_ok=True)
         snap_path.write_bytes(policy_bytes)
 
     _rewrite_summary_csv(ledger_dir, load_trials(ledger_dir))
+
+
+def load_invariants(ledger_dir: Path, trial_id: str) -> list[SampleOutcome]:
+    path = invariants_path(ledger_dir, trial_id)
+    if not path.exists():
+        return []
+    outcomes: list[SampleOutcome] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        outcomes.append(SampleOutcome.from_dict(json.loads(line)))
+    return outcomes
 
 
 def _rewrite_summary_csv(ledger_dir: Path, trials: list[TrialRecord]) -> None:
@@ -417,3 +442,46 @@ def find_contrastive_pairs(
             }
         )
     return pairs
+
+
+def _flat_wires(diag: dict[str, Any]) -> dict[str, Any]:
+    """Extract flat scalar wires strictly from diagnostics['wires'] (no top-level fallback)."""
+    raw = diag.get("wires") if isinstance(diag, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v) <= 40):
+            out[str(k)] = v
+    return out
+
+
+def _wire_equal(a: Any, b: Any) -> bool:
+    if _is_num(a) and _is_num(b):
+        return abs(float(a) - float(b)) <= 1e-6
+    return a == b
+
+
+def summarize_wire_contrast(
+    fail_diag: dict[str, Any],
+    pass_diag: dict[str, Any],
+    fail_target: Any,
+    pass_target: Any,
+) -> dict[str, Any] | None:
+    """Summarize collapsed vs. diverged scalar intermediate wires between FAIL and NEAR."""
+    fw = _flat_wires(fail_diag)
+    pw = _flat_wires(pass_diag)
+    shared = [k for k in fw if k in pw]
+    if not shared:
+        return None
+    collapsed: list[str] = []
+    diverged: dict[str, str] = {}
+    for k in shared:
+        if _wire_equal(fw[k], pw[k]):
+            if fail_target != pass_target:
+                collapsed.append(k)
+        elif len(diverged) < 3:
+            diverged[k] = f"{fw[k]!r} vs {pw[k]!r}"
+    if not collapsed and not diverged:
+        return None
+    return {"collapsed": collapsed[:4], "diverged": diverged}

@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 TrialKind = Literal["explore", "tune", "pivot", "compress"]
-TrialStatus = Literal["kept", "rejected_golden", "baseline", "probe"]
+TrialStatus = Literal["kept", "rejected_golden", "rejected_invariant", "baseline", "probe"]
 
 
 @dataclass(frozen=True)
@@ -85,6 +85,8 @@ class TrialRecord:
     dev_val_score: float | None = None
     overfit_gap: float | None = None
     split_regime: str = "iid"
+    invariants_passed: int | None = None
+    invariants_total: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -97,6 +99,8 @@ class TrialRecord:
         payload.setdefault("dev_val_score", None)
         payload.setdefault("overfit_gap", None)
         payload.setdefault("split_regime", "iid")
+        payload.setdefault("invariants_passed", None)
+        payload.setdefault("invariants_total", None)
         return cls(**payload)
 
 
@@ -107,3 +111,4 @@ class EvalReport:
     record: TrialRecord
     outcomes: list[SampleOutcome]
     golden_failures: list[SampleOutcome]
+    invariant_failures: list[SampleOutcome] = field(default_factory=list)

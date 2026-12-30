@@ -511,3 +511,228 @@ def score_sample(sample, pred):
     policy_snapshot_path(tmp_path / "ledger", "T0001").write_text("# tampered\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Snapshot SHA-256 mismatch"):
         restore_policy(tmp_path, "T0001")
+
+
+def test_v5_formal_firewall_and_wire_surgery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hl.cli import main as cli_main
+    from hl.formal import TrackedInt, check_equivalence_and_ops
+    from hl.harness import PolicySecurityError, verify_policy_ast
+    from hl.ledger import load_invariants, summarize_wire_contrast
+
+    # 1. AST firewall rejects escapes, forbidden imports (even if allowlisted), and referee strings
+    for bad in (
+        "import os\n",
+        "from pathlib import Path\n",
+        "from . import foo\n",
+        "x = eval('1')\n",
+        "x = ().__class__.__mro__\n",
+        "x = 'referee/evaluate_heldout.py'\n",
+    ):
+        with pytest.raises(PolicySecurityError):
+            verify_policy_ast(bad, extra_allowed_imports=("os", "pathlib"))
+    verify_policy_ast("import math\nimport json\n", extra_allowed_imports=("json",))
+
+    # 2. TrackedInt preserves wrapping across chained binary and reverse operators
+    counter = [0]
+    a = TrackedInt(10, counter, ban_comparisons=True)
+    b = TrackedInt(25, counter, ban_comparisons=True)
+    r = ((1 + a) - b) ^ 3
+    assert isinstance(r, TrackedInt)
+    assert counter[0] == 3
+    with pytest.raises(ValueError, match="Forbidden comparison"):
+        _ = a < b
+
+    # 3. CLI exits 2 on AST violation and 1 on rejected_invariant (--allow-gate-fail overrides)
+    pol_dir = tmp_path / "policy"
+    task_dir = tmp_path / "task"
+    pol_dir.mkdir()
+    task_dir.mkdir()
+    (task_dir / "golden.json").write_text("[]", encoding="utf-8")
+    (task_dir / "adapter.py").write_bytes((REPO_ROOT / "meta" / "tasks" / "protocol_lease.py").read_bytes())
+
+    monkeypatch.chdir(tmp_path)
+    (pol_dir / "current.py").write_text("import subprocess\ndef decide(o, s=None): return 'deny', {}\n", encoding="utf-8")
+    assert cli_main(["eval", "--kind", "explore", "--hypothesis", "evil"]) == 2
+    assert "SECURITY/PURITY BLOCKED" in capsys.readouterr().err
+
+    # Unfenced lease policy fails BFS invariant with shortest counterexample trace
+    (pol_dir / "current.py").write_text(
+        """def decide(o, s=None):
+    ev = o['event']
+    if ev == 'acquire':
+        ok = o['active_holder'] is None and o['epoch_in_msg'] > o['active_epoch'] and (o['reserve'] - o['liability'] - o['cost'] >= o['solvency_floor'])
+        return ('grant' if ok else 'deny'), {}
+    if ev in ('renew', 'release'):
+        return ('grant' if o['actor'] == o['active_holder'] else 'deny'), {}
+    return 'deny', {}
+""",
+        encoding="utf-8",
+    )
+    assert cli_main(["eval", "--kind", "explore", "--hypothesis", "unfenced"]) == 1
+    eval_out = capsys.readouterr().out
+    assert "REJECTED_INVARIANT" in eval_out or "NEW BEST" not in eval_out
+    assert "invariants=" in eval_out
+    assert len(load_invariants(tmp_path / "ledger", "T0001")) == 3
+
+    assert cli_main(["eval", "--kind", "explore", "--hypothesis", "unfenced-allow", "--allow-gate-fail"]) == 0
+    capsys.readouterr()
+    assert cli_main(["failures", "T0002"]) == 0
+    fail_out = capsys.readouterr().out
+    assert "Formal invariant violations" in fail_out and "invariant:mutual_exclusion" in fail_out
+
+    assert cli_main(["status"]) == 0
+    st_out = capsys.readouterr().out
+    assert "inv=" in st_out
+
+    # 4. Wire contrast strict isolation (no fallback to top-level adapter diagnostics)
+    wc = summarize_wire_contrast(
+        {"wires": {"same_w": "x", "diff_w": 1}},
+        {"wires": {"same_w": "x", "diff_w": 2}},
+        "A",
+        "B",
+    )
+    assert wc == {"collapsed": ["same_w"], "diverged": {"diff_w": "1 vs 2"}}
+    assert summarize_wire_contrast({"ops": 24, "target": 5}, {"ops": 24, "target": 6}, "A", "B") is None
+
+    # 5. [REJ_GOLD] and [REJ_INV] in hl status + first valid trial after rejection gets status='kept' (not 'baseline')
+    assert "[REJ_GOLD]" in st_out
+    (pol_dir / "current.py").write_text(
+        """def decide(o, s=None):
+    if o['actor'] == 'actor_2': return 'grant', {}
+    ev = o['event']
+    if ev == 'acquire':
+        ok = o['active_holder'] is None and o['epoch_in_msg'] > o['active_epoch'] and (o['reserve'] - o['liability'] - o['cost'] >= o['solvency_floor'])
+        return ('grant' if ok else 'deny'), {}
+    if ev in ('renew', 'release'):
+        ok = o['active_holder'] is not None and o['actor'] == o['active_holder'] and o['epoch_in_msg'] == o['active_epoch']
+        return ('grant' if ok else 'deny'), {}
+    return 'deny', {}
+""",
+        encoding="utf-8",
+    )
+    assert cli_main(["eval", "--kind", "pivot", "--hypothesis", "actor-biased", "--allow-gate-fail"]) == 0
+    capsys.readouterr()
+    assert cli_main(["status"]) == 0
+    assert "[REJ_INV]" in capsys.readouterr().out
+    (pol_dir / "current.py").write_text(
+        """def decide(o, s=None):
+    ev = o['event']
+    if ev == 'acquire':
+        ok = o['active_holder'] is None and o['epoch_in_msg'] > o['active_epoch'] and (o['reserve'] - o['liability'] - o['cost'] >= o['solvency_floor'])
+        return ('grant' if ok else 'deny'), {}
+    if ev in ('renew', 'release'):
+        ok = o['active_holder'] is not None and o['actor'] == o['active_holder'] and o['epoch_in_msg'] == o['active_epoch']
+        return ('grant' if ok else 'deny'), {}
+    return 'deny', {}
+""",
+        encoding="utf-8",
+    )
+    assert cli_main(["eval", "--kind", "pivot", "--hypothesis", "fenced+solvency"]) == 0
+    capsys.readouterr()
+    assert cli_main(["restore", "best"]) == 0
+    assert "status=kept" in capsys.readouterr().out
+
+    # 6. BFO witness clarifies orig_pred/swapped_pred with target='ic_invariant'
+    import types
+
+    from hl.formal import check_bfo_symmetry
+    from hl.protocol import Sample
+    mem_mod = types.SimpleNamespace(decide=lambda o, s=None: ("A" if o["dom"] == "a.com" else "B", {}))
+    bfo = check_bfo_symmetry(mem_mod, [Sample("s1", {"dom": "a.com"}, "A"), Sample("s2", {"dom": "b.com"}, "B")], ic_keys=("dom",))
+    assert not bfo[0].passed and bfo[0].target == "ic_invariant"
+    assert bfo[0].obs_summary["orig_pred"] == "A" and bfo[0].obs_summary["swapped_pred"] == "B"
+
+    # 7. TrackedInt ops counter counts bitvec kernel correctly
+    m = types.SimpleNamespace(decide=lambda o, s=None: o["x"] + 1)
+    eq_out = check_equivalence_and_ops(m, lambda o: o["x"] + 1, [{"x": 5}], max_ops=1)
+    assert all(o.passed for o in eq_out)
+    m_bad = types.SimpleNamespace(decide=lambda o, s=None: (o["x"] + 1) if o["x"] > 0 else 0)
+    bad_out = check_equivalence_and_ops(m_bad, lambda o: o["x"] + 1, [{"x": 5}], max_ops=2, ban_branches=True)
+    assert any(not o.passed for o in bad_out)
+
+
+def test_v6_zero_gap_lifters_concepts_olog_poly(tmp_path: Path) -> None:
+    import types
+
+    from hl.formal import (
+        Mat2,
+        OlogSchema,
+        OrderedPair,
+        PolyMode,
+        PolySpec,
+        check_eop_concept,
+        check_olog_and_poly,
+    )
+    from hl.lift import (
+        BitVecParam,
+        PolicyLiftError,
+        lift_policy_to_lean_bitvec,
+        lift_policy_to_quint,
+    )
+    from hl.protocol import Sample
+
+    # 1. Lean lifter accepts straight-line BitVec AST and rejects branches
+    lean_src = lift_policy_to_lean_bitvec(
+        "def decide(obs, s=None):\n    x = obs['a'] ^ obs['b']\n    return x >> 2, {}\n",
+        [BitVecParam("a", 8), BitVecParam("b", 8)],
+        spec_lean_body="  (a.setWidth 64) ^^^ (b.setWidth 64)",
+    )
+    assert "BitVec.sshiftRight" in lean_src and "bv_decide" in lean_src and "#print axioms" in lean_src
+    with pytest.raises(PolicyLiftError):
+        lift_policy_to_lean_bitvec(
+            "def decide(obs, s=None):\n    return (1 if obs['a'] else 0), {}\n",
+            [BitVecParam("a", 8)],
+            spec_lean_body="  (0 : BitVec 64)",
+        )
+
+    # 2. Quint lifter handles tuple unpack, nullable string checks, and rejects loops
+    obs_fields = {"ev": "str", "h": "str_nullable", "actor": "str"}
+    q_src = lift_policy_to_quint(
+        "def decide(obs, s=None):\n"
+        "    ev, h = obs['ev'], obs['h']\n"
+        "    return ('grant' if (ev in ('renew', 'release') and h is not None and obs['actor'] == h) else 'deny'), {}\n",
+        obs_fields,
+    )
+    assert 'Set("renew", "release").contains(ev)' in q_src
+    assert '(h != "")' in q_src
+    with pytest.raises(PolicyLiftError):
+        lift_policy_to_quint("def decide(obs, s=None):\n    for _ in (1,):\n        pass\n    return 'deny', {}\n", obs_fields)
+
+    # 3. EoP Mat2 non-commutative monoid + OrderedPair strict-weak-order stability
+    c = [0]
+    a, b = Mat2(1, 1, 0, 1, c), Mat2(1, 0, 1, 1, c)
+    assert (a * b) != (b * a) and c[0] == 2
+    res = check_eop_concept(
+        types.SimpleNamespace(decide=lambda o, s=None: (o["a"] * o["b"], {})),
+        [("nc", {"a": a, "b": b}, Mat2(2, 1, 1, 1), c, 1)],
+    )
+    assert res[0].passed
+    p1, p2 = OrderedPair(1, "first", c), OrderedPair(1, "second", c)
+    assert p1 == p2 and not p1.full_eq(p2)
+
+    # 4. OlogSchema + PolySpec enforcement
+    olog = OlogSchema(
+        fields={"who": ("IC", str), "score": ("Quality", int)},
+        path_equations={"high_accepts": lambda o, p: p == "accept" if o["score"] >= 8 else True},
+    )
+    poly = PolySpec(
+        initial_mode="S0",
+        modes={"S0": PolyMode(frozenset({"go"}), frozenset({"S1"}), frozenset({"x"}))},
+    )
+    r_olog = check_olog_and_poly(
+        types.SimpleNamespace(decide=lambda o, s=None: ("accept" if o["score"] >= 8 else "wait", {})),
+        [Sample("s1", {"who": "a", "score": 9}, "accept"), Sample("s2", {"who": "b", "score": 2}, "wait")],
+        olog=olog,
+    )
+    assert all(o.passed for o in r_olog)
+    r_poly_bad = check_olog_and_poly(
+        types.SimpleNamespace(decide=lambda o, s=None: ("bad", {})),
+        [],
+        poly=poly,
+        episodes=[[{"x": 1}]],
+    )
+    assert not r_poly_bad[0].passed and r_poly_bad[0].failure_tag == "poly_mode_violation"
+
+

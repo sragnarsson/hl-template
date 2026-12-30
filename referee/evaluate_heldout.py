@@ -11,7 +11,7 @@ import json
 import sys
 from pathlib import Path
 
-from hl.harness import evaluate_samples, load_module_from_path, verify_frozen_manifest
+from hl.harness import evaluate_samples, load_verified_policy, verify_frozen_manifest
 from task.adapter import _generate_demo_samples, score_sample, summarize_obs
 
 
@@ -35,7 +35,8 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest = verify_frozen_manifest(args.freeze_dir)
     policy_path = args.freeze_dir / "policy.py"
-    policy_mod = load_module_from_path("hl_frozen_policy", policy_path)
+    allowed = getattr(_HeldoutAdapter, "ALLOWED_IMPORTS", ())
+    policy_mod = load_verified_policy("hl_frozen_policy", policy_path, extra_allowed_imports=allowed)
 
     samples = load_heldout_samples()
     outcomes = evaluate_samples(policy_mod, _HeldoutAdapter, samples)

@@ -113,3 +113,10 @@ def summarize_obs(obs: dict[str, Any]) -> dict[str, Any]:
         "from_local": obs["from_local"],
         "has_list_unsub": int(bool(obs["has_list_unsub"])),
     }
+
+
+def check_invariants(policy_module: Any) -> list[Any]:
+    """Verify BFO Independent Continuant symmetry: relabeling `root_domain` cannot flip output."""
+    from hl.formal import check_bfo_symmetry
+
+    return check_bfo_symmetry(policy_module, load_dev_samples(), ic_keys=("root_domain",))
